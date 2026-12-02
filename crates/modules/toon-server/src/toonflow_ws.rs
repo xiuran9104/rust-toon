@@ -1,4 +1,6 @@
-use crate::{ToonState, shared::require, toonflow_agent_history, toonflow_agents};
+use crate::{
+    ToonState, shared::require, toonflow_agent_history, toonflow_agent_jobs, toonflow_agents,
+};
 use axum::{
     extract::{
         Extension, Path, Query, State,
@@ -11,7 +13,6 @@ use rust_toon_framework_security::{AuthenticatedSession, CurrentUser};
 use rust_toon_framework_web::AppError;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
 use tracing::warn;
 
 // ---------------------------------------------------------------------------
@@ -151,6 +152,16 @@ pub struct WsEmitter {
 }
 
 impl WsEmitter {
+    /// 无头执行（worker 侧）用的发射器：通道已关闭，所有 send 静默丢弃；
+    /// 事件/增量/记忆由调用方照常落库。
+    pub fn detached() -> Self {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        Self {
+            tx,
+            socket_io: false,
+        }
+    }
+
     fn send_json(&self, value: &Value) {
         let text = if self.socket_io {
             format!("42[\"toonflow\",{}]", value)
@@ -413,22 +424,20 @@ async fn handle_socket(
         }
     });
 
-    // Resolve agent key
-    let agent_key = match toonflow_agents::agent_key_for(&agent_type) {
-        Ok(k) => k.to_string(),
-        Err(_) => return,
-    };
+    // Resolve/validate agent key（执行体在 worker，网关侧仅做校验）
+    if toonflow_agents::agent_key_for(&agent_type).is_err() {
+        return;
+    }
 
     // Think config defaults
     let mut think = true;
     let mut think_level: i32 = 1;
 
-    // Abort controller
-    let (mut abort_tx, _abort_rx) = watch::channel(false);
+    // durable 第三阶段：执行体在 toon-worker（toon.agent_run 作业），
+    // 本会话只持有尾随转发任务；Stop/新对话通过 cancel_requested +
+    // mark_run_canceled 跨进程取消，转发任务负责把终态画进气泡。
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_message: Option<(String, String)> = None;
-    // durable 第三阶段：本会话最近发起的运行 ID。abort 会阻止任务体收尾，
-    // 因此 Chat/Stop/UpdateContext 在中止任务时同步把运行行标记为 canceled。
     let mut active_run_id: Option<i64> = None;
 
     // New clients restore one bounded history page in a single frame. Keep the
@@ -631,10 +640,8 @@ async fn handle_socket(
                 let (msg_id, _msg_dt) = emitter.new_message(agent_name, "assistant");
                 let text_cid = emitter.add_content(&msg_id, "text", &json!(""));
 
-                // Abort an in-flight HTTP/LLM request immediately. The watch
-                // signal remains useful for cooperative cancellation inside
-                // tool loops, while JoinHandle::abort handles the await that
-                // is currently blocked on the upstream request.
+                // 停掉旧运行的尾随转发，并把旧运行的持久化行标记取消
+                //（worker 循环在下一轮租约感知后退出）。
                 if let Some(task) = active_task.take() {
                     task.abort();
                 }
@@ -646,21 +653,15 @@ async fn handle_socket(
                     );
                     emitter.text_complete(&old_message, &old_content);
                 }
-                // abort 阻止任务体收尾，这里同步把旧运行的持久化行收掉。
-                if let Some(old_run_id) = active_run_id.take() {
-                    toonflow_agents::unregister_active_run(old_run_id);
-                    match toonflow_agents::mark_run_canceled(
+                if let Some(old_run_id) = active_run_id.take()
+                    && let Err(error) = toonflow_agents::mark_run_canceled(
                         &state.pool,
                         old_run_id,
                         "用户开始了新的 Agent 运行",
                     )
                     .await
-                    {
-                        Ok(_) => {}
-                        Err(error) => {
-                            warn!(%error, run_id = old_run_id, "failed to cancel superseded agent run")
-                        }
-                    }
+                {
+                    warn!(%error, run_id = old_run_id, "failed to cancel superseded agent run")
                 }
 
                 // Build the agent request
@@ -674,14 +675,8 @@ async fn handle_socket(
                     think_level,
                 };
 
-                // Create fresh abort channel for this run
-                // Cancel the previous run, but keep this WebSocket session
-                // alive so the user can immediately submit another message.
-                let _ = abort_tx.send(true);
-                let (new_abort_tx, new_abort_rx) = watch::channel(false);
-                abort_tx = new_abort_tx;
-
-                // durable 第三阶段：WS 运行入库，重连可查、任何会话可停。
+                // durable 第三阶段：运行入库并入队 toon.agent_run 作业，
+                // 执行体在 toon-worker；网关会话只做尾随转发。
                 let run_id = match toonflow_agents::create_run(&state, &request).await {
                     Ok(id) => id,
                     Err(error) => {
@@ -695,61 +690,41 @@ async fn handle_socket(
                         continue;
                     }
                 };
+                if let Err(error) =
+                    toonflow_agent_jobs::enqueue_agent_run(&state.pool, run_id, request.project_id)
+                        .await
+                {
+                    let friendly = friendly_error(&error);
+                    emitter.text_delta(&msg_id, &text_cid, &format!("\n\n错误：{friendly}"));
+                    emitter.text_complete(&msg_id, &text_cid);
+                    emitter.update_message(&msg_id, "error", Some(&error));
+                    let _ = toonflow_agents::mark_run_canceled(
+                        &state.pool,
+                        run_id,
+                        "入队失败，运行已取消",
+                    )
+                    .await;
+                    continue;
+                }
                 active_run_id = Some(run_id);
                 emitter.send_json(&json!({
                     "event": "run:started",
                     "data": { "runId": run_id, "state": "running" }
                 }));
 
-                // Spawn agent execution
-                let exec_emitter = emitter.clone();
-                let exec_state = state.clone();
-                let exec_agent_key = agent_key.clone();
-                let exec_target = toonflow_agents::LiveRunTarget {
-                    msg_id: msg_id.clone(),
-                    text_cid: text_cid.clone(),
+                active_task = Some(spawn_event_forwarder(
+                    state.pool.clone(),
+                    emitter.clone(),
                     run_id,
-                };
-                let exec_abort_rx = new_abort_rx;
-
-                let spawned = tokio::spawn(async move {
-                    let result = toonflow_agents::run_with_emitter(
-                        &exec_state,
-                        &request,
-                        &exec_agent_key,
-                        &exec_emitter,
-                        &exec_target,
-                        exec_abort_rx,
-                    )
-                    .await;
-
-                    match result {
-                        Ok(_) => {
-                            exec_emitter.text_complete(&exec_target.msg_id, &exec_target.text_cid);
-                            exec_emitter.update_message(&exec_target.msg_id, "complete", None);
-                        }
-                        Err(error) => {
-                            let friendly = friendly_error(&error);
-                            exec_emitter.text_delta(
-                                &exec_target.msg_id,
-                                &exec_target.text_cid,
-                                &format!("\n\n错误：{friendly}"),
-                            );
-                            exec_emitter.text_complete(&exec_target.msg_id, &exec_target.text_cid);
-                            exec_emitter.update_message(&exec_target.msg_id, "error", Some(&error));
-                        }
-                    }
-                    // 任务体自然结束（含 Err 与被 Stop 协作中止）时注销；
-                    // 被 abort 的路径由 Chat/Stop/UpdateContext 分支注销。
-                    toonflow_agents::unregister_active_run(run_id);
-                });
-                toonflow_agents::register_active_run(run_id, spawned.abort_handle());
-                active_task = Some(spawned);
+                    msg_id.clone(),
+                    text_cid.clone(),
+                ));
                 active_message = Some((msg_id, text_cid));
             }
 
             ClientMessage::Stop => {
-                let _ = abort_tx.send(true);
+                // 停掉尾随转发并直接终态化运行行；worker 循环在下一轮
+                // 租约感知后退出（terminal_state_for_error 归为 canceled）。
                 if let Some(task) = active_task.take() {
                     task.abort();
                 }
@@ -757,13 +732,11 @@ async fn handle_socket(
                     emitter.text_complete(&message_id, &content_id);
                     emitter.update_message(&message_id, "canceled", Some("用户已中止"));
                 }
-                if let Some(run_id) = active_run_id.take() {
-                    toonflow_agents::unregister_active_run(run_id);
-                    if let Err(error) =
+                if let Some(run_id) = active_run_id.take()
+                    && let Err(error) =
                         toonflow_agents::mark_run_canceled(&state.pool, run_id, "用户已中止").await
-                    {
-                        warn!(%error, run_id, "failed to cancel agent run");
-                    }
+                {
+                    warn!(%error, run_id, "failed to cancel agent run");
                 }
             }
 
@@ -820,19 +793,16 @@ async fn handle_socket(
                     emitter.send_json(&json!({"event":"updateContext:ack","data":{"success":false,"message":"无权访问该 Agent 上下文"}}));
                     continue;
                 }
-                let _ = abort_tx.send(true);
                 if let Some(task) = active_task.take() {
                     task.abort();
                 }
                 active_message = None;
-                if let Some(run_id) = active_run_id.take() {
-                    toonflow_agents::unregister_active_run(run_id);
-                    if let Err(error) =
+                if let Some(run_id) = active_run_id.take()
+                    && let Err(error) =
                         toonflow_agents::mark_run_canceled(&state.pool, run_id, "会话上下文已切换")
                             .await
-                    {
-                        warn!(%error, run_id, "failed to cancel agent run on context switch");
-                    }
+                {
+                    warn!(%error, run_id, "failed to cancel agent run on context switch");
                 }
                 params.isolation_key = isolation_key;
                 params.project_id = project_id;
@@ -851,4 +821,132 @@ async fn handle_socket(
     drop(active_task);
     forward_handle.abort();
     heartbeat_handle.abort();
+}
+
+/// durable 第三阶段：worker 在 toon-worker 执行运行，事件 200ms 批量落库；
+/// 本会话以 500ms 尾随 `agent_run_events` 的方式把增量/工具帧重放给当前
+/// 连接，体验与进程内执行一致。断连即停（任务随会话存活），重连走
+/// `run:active` 探测 + `/agents/events` 回放路径。
+fn spawn_event_forwarder(
+    pool: sqlx::PgPool,
+    emitter: WsEmitter,
+    run_id: i64,
+    message_id: String,
+    content_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut cursor: i64 = 0;
+        // tool_call 事件刻意不持久化参数（对齐事件表设计），本地生成
+        // 内容块 id 并按工具名配对后续 tool_result。
+        let mut pending_tools: std::collections::VecDeque<(String, String)> = Default::default();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let rows = match sqlx::query_as::<_, (i64, String, Value)>(
+                "SELECT id,event_type,data FROM toonflow.agent_run_events
+                 WHERE run_id=$1 AND id>$2 ORDER BY id LIMIT 200",
+            )
+            .bind(run_id)
+            .bind(cursor)
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    warn!(%error, run_id, "event forwarder poll failed");
+                    continue;
+                }
+            };
+            let mut terminal: Option<(String, Option<String>)> = None;
+            for (id, event_type, data) in rows {
+                cursor = id;
+                match event_type.as_str() {
+                    "delta" => {
+                        if let Some(text) = data.get("text").and_then(Value::as_str) {
+                            emitter.text_delta(&message_id, &content_id, text);
+                        }
+                    }
+                    "tool_call" => {
+                        let name = data
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let tool_call_id = uuid::Uuid::new_v4().to_string();
+                        let cid = emitter.tool_call_start(&message_id, &tool_call_id, &name);
+                        pending_tools.push_back((name, cid));
+                    }
+                    "tool_result" => {
+                        let name = data
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
+                        if let Some(position) =
+                            pending_tools.iter().position(|(tool, _)| *tool == name)
+                        {
+                            let (_, cid) = pending_tools.remove(position).expect("checked above");
+                            if success {
+                                emitter.tool_call_success(&message_id, &cid, &cid, "工具执行完成");
+                            } else {
+                                let error = data
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("工具执行失败");
+                                emitter.tool_call_error(&message_id, &cid, &cid, error);
+                            }
+                        }
+                    }
+                    "completed" => terminal = Some(("complete".to_string(), None)),
+                    "failed" => {
+                        terminal = Some((
+                            "error".to_string(),
+                            data.get("error").and_then(Value::as_str).map(str::to_owned),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            if terminal.is_none() {
+                // mark_run_canceled / HTTP stop 不写事件行，靠运行状态兜底。
+                let state: Option<String> =
+                    sqlx::query_scalar("SELECT state FROM toonflow.agent_runs WHERE id=$1")
+                        .bind(run_id)
+                        .fetch_optional(&pool)
+                        .await
+                        .ok()
+                        .flatten();
+                match state.as_deref() {
+                    Some("running") | Some("pending") => {}
+                    Some("canceled") => {
+                        terminal = Some(("canceled".to_string(), Some("用户已中止".to_string())))
+                    }
+                    Some(other) => {
+                        terminal = Some((
+                            if other == "success" {
+                                "complete"
+                            } else {
+                                "error"
+                            }
+                            .to_string(),
+                            None,
+                        ))
+                    }
+                    None => terminal = Some(("error".to_string(), None)),
+                }
+            }
+            if let Some((status, error)) = terminal {
+                if status == "error" {
+                    let friendly = error
+                        .as_deref()
+                        .map(friendly_error)
+                        .unwrap_or_else(|| "执行失败".to_string());
+                    emitter.text_delta(&message_id, &content_id, &format!("\n\n错误：{friendly}"));
+                }
+                emitter.text_complete(&message_id, &content_id);
+                emitter.update_message(&message_id, &status, error.as_deref());
+                return;
+            }
+        }
+    })
 }

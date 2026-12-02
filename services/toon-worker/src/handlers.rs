@@ -1,4 +1,13 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::sync::Semaphore;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -41,6 +50,55 @@ impl HandlerRegistry {
 pub struct VideoExportHandler;
 
 pub struct VideoQualityHandler;
+
+/// durable 第三阶段：Agent 运行执行体。LLM 调用是 IO 密集型，与
+/// FFmpeg/CPU 闸分开限流（TOON_AGENT_RUN_MAX_CONCURRENT，默认 2）。
+pub struct AgentRunHandler;
+
+/// Agent 运行的进程级并发闸。LazyLock 信号量在首次分发时按环境变量
+/// 初始化；零值按 1 处理。
+fn agent_run_permits() -> &'static Semaphore {
+    use std::sync::OnceLock;
+    static PERMITS: OnceLock<Semaphore> = OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let configured = std::env::var("TOON_AGENT_RUN_MAX_CONCURRENT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2);
+        Semaphore::new(configured.max(1))
+    })
+}
+
+/// 闸占用计数（/metrics 之外的轻量可观测；日志用）。
+static AGENT_RUNS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+#[async_trait]
+impl JobHandler for AgentRunHandler {
+    fn kind(&self) -> &'static str {
+        rust_toon_toon_server::AGENT_RUN_JOB_KIND
+    }
+
+    async fn execute(&self, store: &JobStore, job: &ClaimedJob) -> Result<Value, String> {
+        let permit = agent_run_permits()
+            .acquire()
+            .await
+            .map_err(|_| "agent run semaphore closed".to_string())?;
+        let in_flight = AGENT_RUNS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        let result = rust_toon_toon_server::execute_distributed_agent_run(
+            store.pool(),
+            job.id,
+            job.task_id,
+            job.lease_token,
+            job.attempt,
+            job.payload.clone(),
+        )
+        .await;
+        AGENT_RUNS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        drop(permit);
+        tracing::debug!(in_flight, job_id = job.id, "agent run finished");
+        result
+    }
+}
 
 #[async_trait]
 impl JobHandler for VideoQualityHandler {

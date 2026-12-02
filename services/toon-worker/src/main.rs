@@ -18,8 +18,8 @@ use axum::{
 };
 use futures_util::StreamExt;
 use handlers::{
-    HandlerRegistry, JobHandler, ScheduledInfraHandler, TestNoopHandler, VideoExportHandler,
-    VideoQualityHandler,
+    AgentRunHandler, HandlerRegistry, JobHandler, ScheduledInfraHandler, TestNoopHandler,
+    VideoExportHandler, VideoQualityHandler,
 };
 use job_store::{ClaimResult, CompletionDisposition, FailureDisposition, JobStore};
 use rust_toon_framework_common::ServiceConfig;
@@ -183,6 +183,11 @@ async fn main() -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     handlers
         .register(VideoExportHandler)
+        .map_err(anyhow::Error::msg)?;
+    // durable 第三阶段：Agent 模型调用循环由 worker 执行（toon.agent_run）。
+    // 执行路径需要构造鉴权令牌服务，worker 环境必须提供 JWT_SECRET。
+    handlers
+        .register(AgentRunHandler)
         .map_err(anyhow::Error::msg)?;
     handlers
         .register(ScheduledInfraHandler)

@@ -3,13 +3,13 @@ use crate::toonflow_episode_renders::{ensure_project_access, ensure_script_in_pr
 use crate::{
     ToonState, ai_client,
     shared::require,
-    toonflow_agent_runtime,
+    toonflow_agent_jobs, toonflow_agent_runtime,
     toonflow_agent_tools::{self, RunLease},
     toonflow_ws::WsEmitter,
 };
 use axum::{Json, extract::State};
 use rust_toon_framework_common::ApiResponse;
-use rust_toon_framework_security::CurrentUser;
+use rust_toon_framework_security::{CurrentUser, SecurityConfig, TokenService};
 use rust_toon_framework_web::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,23 +24,6 @@ use tracing::{info, warn};
 
 static ACTIVE_RUNS: LazyLock<Mutex<HashMap<i64, tokio::task::AbortHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// durable 第三阶段：WebSocket 发起的运行也注册进进程活跃集。
-/// 这样 HTTP stop 能跨会话 abort 它，周期 recover_stale 也不会把
-/// 本进程仍在执行（但单轮超过租约窗口）的运行误判为中断。
-pub(crate) fn register_active_run(run_id: i64, handle: tokio::task::AbortHandle) {
-    ACTIVE_RUNS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(run_id, handle);
-}
-
-pub(crate) fn unregister_active_run(run_id: i64) {
-    ACTIVE_RUNS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&run_id);
-}
 
 /// 把按 token 到达的流式 delta 合并为约一个时间窗口一行的写入量。
 /// durable 路径与 WS 路径共用：`push` 在窗口到期时返回应落库的块，
@@ -123,9 +106,10 @@ pub(crate) async fn latest_running_run(
     .await
 }
 
-/// 运行以错误收尾时的终态：用户主动中止归为 canceled，其余为 failed。
+/// 运行以错误收尾时的终态：用户主动中止（含停止后运行循环在下一轮
+/// 发现“运行已结束”）归为 canceled，其余为 failed。
 fn terminal_state_for_error(error: &str) -> &'static str {
-    if error.contains("用户已中止") {
+    if error.contains("用户已中止") || error.contains("运行已结束") {
         "canceled"
     } else {
         "failed"
@@ -1056,6 +1040,10 @@ async fn run_native_tools(
         json!({"role":"user","content":request.content}),
     ];
     for _ in 0..12 {
+        // durable 第二/三阶段：进程内同步路径同样逐轮续租并感知取消；
+        // 单轮模型调用期间由心跳任务维持租约，防止长请求被误判中断。
+        renew_lease_and_check_cancel(&state.pool, run_id).await?;
+        let heartbeat = spawn_lease_heartbeat(&state.pool, run_id);
         let raw = ai_client::project_text_tools(
             &state.pool,
             agent_key,
@@ -1063,7 +1051,9 @@ async fn run_native_tools(
             messages.clone(),
             native_tool_definitions(&request.agent_type),
         )
-        .await?;
+        .await;
+        heartbeat.abort();
+        let raw = raw?;
         let message = raw
             .pointer("/choices/0/message")
             .cloned()
@@ -1300,7 +1290,7 @@ pub(crate) async fn create_run(state: &ToonState, request: &ChatRequest) -> Resu
     if request.isolation_key.trim().is_empty() || request.content.trim().is_empty() {
         return Err(AppError::bad_request("isolationKey 和 content 不能为空"));
     }
-    let run_id: i64 = sqlx::query_scalar("INSERT INTO toonflow.agent_runs(agent_type,isolation_key,project_id,script_id,input,state,think,think_level,start_time) VALUES($1,$2,$3,$4,$5,'running',$6,$7,$8) RETURNING id").bind(&request.agent_type).bind(&request.isolation_key).bind(request.project_id).bind(request.script_id).bind(&request.content).bind(request.think).bind(request.think_level.clamp(0,3)).bind(now_ms()).fetch_one(&state.pool).await.map_err(|_|AppError::internal("failed to start agent run"))?;
+    let run_id: i64 = sqlx::query_scalar("INSERT INTO toonflow.agent_runs(agent_type,isolation_key,project_id,script_id,input,state,think,think_level,start_time,lease_until,heartbeat_at) VALUES($1,$2,$3,$4,$5,'running',$6,$7,$8,now()+interval '90 seconds',$9) RETURNING id").bind(&request.agent_type).bind(&request.isolation_key).bind(request.project_id).bind(request.script_id).bind(&request.content).bind(request.think).bind(request.think_level.clamp(0,3)).bind(now_ms()).bind(now_ms()).fetch_one(&state.pool).await.map_err(|_|AppError::internal("failed to start agent run"))?;
     Ok(run_id)
 }
 
@@ -1527,6 +1517,8 @@ async fn run_with_emitter_inner(
         let stream_message = msg_id.to_string();
         let stream_content = text_cid.to_string();
         let event_pool = state.pool.clone();
+        // 单轮流式调用可能超过 90 秒租约：期间由心跳任务维持租约。
+        let heartbeat = spawn_lease_heartbeat(&state.pool, run_id);
         let raw = ai_client::project_text_tools_stream(
             &state.pool,
             agent_key,
@@ -1556,7 +1548,9 @@ async fn run_with_emitter_inner(
                 }
             },
         )
-        .await?;
+        .await;
+        heartbeat.abort();
+        let raw = raw?;
         if let Some(tail) = batcher.take_tail() {
             sqlx::query("INSERT INTO toonflow.agent_run_events(run_id,event_type,data,create_time)VALUES($1,'delta',$2,$3)")
                 .bind(run_id)
@@ -1693,8 +1687,24 @@ pub async fn chat(
     require(&user, "toon:project:update")?;
     recover_stale(&state).await;
     let run_id = create_run(&state, &request).await?;
-    let output = perform_run(&state, &request, run_id)
+    // 进程内同步执行（请求作用域）。注册活跃集防止本进程周期 sweep
+    // 把超过一个租约周期的长请求误判为中断。
+    let task_state = state.clone();
+    let handle = tokio::spawn(async move {
+        let result = perform_run(&task_state, &request, run_id).await;
+        ACTIVE_RUNS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&run_id);
+        result
+    });
+    ACTIVE_RUNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(run_id, handle.abort_handle());
+    let output = handle
         .await
+        .map_err(|_| AppError::internal("agent run task aborted"))?
         .map_err(AppError::bad_request)?;
     Ok(Json(ApiResponse::new(
         json!({"id":run_id,"state":"success","content":output}),
@@ -1718,18 +1728,11 @@ pub async fn start(
     .await?;
     recover_stale(&state).await;
     let run_id = create_run(&state, &request).await?;
-    let task_state = state.clone();
-    let handle = tokio::spawn(async move {
-        let _ = perform_run(&task_state, &request, run_id).await;
-        ACTIVE_RUNS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&run_id);
-    });
-    ACTIVE_RUNS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(run_id, handle.abort_handle());
+    // durable 第三阶段：执行体迁入 toon-worker——网关只创建运行并入队，
+    // 崩溃/重启网关不再影响进行中的运行（作业重投递即断点续跑）。
+    toonflow_agent_jobs::enqueue_agent_run(&state.pool, run_id, request.project_id)
+        .await
+        .map_err(AppError::bad_request)?;
     Ok(Json(ApiResponse::new(
         json!({"id":run_id,"state":"running"}),
     )))
@@ -1788,6 +1791,31 @@ pub async fn events(
     Ok(Json(ApiResponse::new(rows)))
 }
 
+/// 单轮模型调用期间的租约心跳：每 30 秒续租一次，轮结束即 abort。
+/// 没有它，超过 90 秒的单轮调用会被其它进程的 recover_stale 误判中断
+/// （durable 第三阶段执行体不再与本进程 ACTIVE_RUNS 同生命周期）。
+pub(crate) fn spawn_lease_heartbeat(pool: &sqlx::PgPool, run_id: i64) -> tokio::task::AbortHandle {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let _ = sqlx::query(
+                "UPDATE toonflow.agent_runs
+                 SET lease_until=now()+interval '90 seconds', heartbeat_at=$2
+                 WHERE id=$1 AND state='running'",
+            )
+            .bind(run_id)
+            .bind(now_ms())
+            .execute(&pool)
+            .await;
+        }
+    })
+    .abort_handle()
+}
+
 async fn recover_stale(state: &ToonState) {
     let active = ACTIVE_RUNS
         .lock()
@@ -1797,7 +1825,9 @@ async fn recover_stale(state: &ToonState) {
         .collect::<Vec<_>>();
     // durable 第二阶段：只有租约已过期且不在本进程活跃集的运行才判中断；
     // 其他副本仍在心跳的运行不受影响。
-    let _=sqlx::query("UPDATE toonflow.agent_runs SET state='interrupted',error_reason='服务重启导致任务中断',finish_time=$1 WHERE state='running' AND NOT(id=ANY($2)) AND (lease_until IS NULL OR lease_until<now())").bind(now_ms()).bind(active).execute(&state.pool).await;
+    // durable 第三阶段：有活跃 toon.agent_run 作业的运行由作业机制
+    // 全权负责（worker 崩溃后作业重投递即断点续跑），sweep 不得终态化。
+    let _=sqlx::query("UPDATE toonflow.agent_runs SET state='interrupted',error_reason='服务重启导致任务中断',finish_time=$1 WHERE state='running' AND NOT(id=ANY($2)) AND (lease_until IS NULL OR lease_until<now()) AND NOT EXISTS (SELECT 1 FROM toonflow.distributed_jobs j WHERE j.kind=$3 AND j.payload->>'runId'=toonflow.agent_runs.id::text AND j.state IN ('queued','running','retry'))").bind(now_ms()).bind(active).bind(toonflow_agent_jobs::AGENT_RUN_JOB_KIND).execute(&state.pool).await;
 }
 
 /// 单次清理：删除早于保留窗口的运行事件，返回删除行数。
@@ -1993,18 +2023,10 @@ pub async fn retry(
         .execute(&state.pool)
         .await
         .map_err(|_| AppError::internal("failed to link retry run"))?;
-    let task_state = state.clone();
-    let handle = tokio::spawn(async move {
-        let _ = perform_run(&task_state, &request, run_id).await;
-        ACTIVE_RUNS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&run_id);
-    });
-    ACTIVE_RUNS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(run_id, handle.abort_handle());
+    // durable 第三阶段：与 start 一致，重试运行入队由 worker 执行。
+    toonflow_agent_jobs::enqueue_agent_run(&state.pool, run_id, request.project_id)
+        .await
+        .map_err(AppError::bad_request)?;
     Ok(Json(ApiResponse::new(
         json!({"id":run_id,"state":"running","retryOf":source.id}),
     )))
@@ -2466,5 +2488,320 @@ mod agent_run_lifecycle_database_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+}
+
+/// durable 第三阶段：worker 侧 Agent 运行执行入口（分布式作业协议）。
+/// 作业重试只发生在 worker 崩溃（租约过期重投递）之后——运行行仍为
+/// `running`，注入断点续跑指令继续推进；运行到达任意终态即作业成功。
+/// 用户在排队/执行期间取消的运行直接按 canceled 收尾。
+#[derive(Debug, FromRow)]
+struct AgentJobRunRow {
+    agent_type: String,
+    isolation_key: String,
+    project_id: i64,
+    script_id: Option<i64>,
+    input: String,
+    think: bool,
+    think_level: i32,
+    state: String,
+    cancel_requested: bool,
+}
+
+pub async fn execute_distributed_agent_run(
+    pool: &sqlx::PgPool,
+    job_id: i64,
+    task_id: i64,
+    lease_token: uuid::Uuid,
+    attempt: i32,
+    payload: Value,
+) -> Result<Value, String> {
+    let _ = (job_id, lease_token); // 作业租约由框架管理；运行行由 RunLease 续租
+    let run_id = payload
+        .get("runId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "payload 缺少 runId".to_string())?;
+    let row: Option<AgentJobRunRow> = sqlx::query_as(
+        "SELECT agent_type,isolation_key,project_id,script_id,input,think,think_level,state,cancel_requested
+         FROM toonflow.agent_runs WHERE id=$1",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("载入 Agent 运行失败：{error}"))?;
+    let Some(row) = row else {
+        // 运行行已随项目删除级联清理：作业直接成功收尾。
+        toonflow_agent_jobs::finish_agent_run_task(pool, task_id, "failed", Some("运行行不存在"))
+            .await;
+        return Ok(json!({"runId": run_id, "state": "missing"}));
+    };
+    if row.state != "running" {
+        // 排队期间被停止/重试链路终态化的运行：作业照常成功收尾。
+        toonflow_agent_jobs::finish_agent_run_task(
+            pool,
+            task_id,
+            &row.state,
+            Some(row.state.as_str()),
+        )
+        .await;
+        return Ok(json!({"runId": run_id, "state": row.state}));
+    }
+    if row.cancel_requested {
+        let _ = mark_run_canceled(pool, run_id, "用户已中止").await;
+        toonflow_agent_jobs::finish_agent_run_task(pool, task_id, "canceled", Some("用户已中止"))
+            .await;
+        return Ok(json!({"runId": run_id, "state": "canceled"}));
+    }
+
+    let agent_type = row.agent_type.clone();
+    let mut content = row.input;
+    // 断点续跑（对齐方案 P1）：作业重试时注入已完成阶段与继续点，
+    // 避免整单重放；scriptAgent 侧由 scriptEpisodes 检查点天然防重。
+    if attempt > 1
+        && agent_type == "productionAgent"
+        && let Some(resume) =
+            production_resume_context(pool, Some(row.project_id), row.script_id).await
+    {
+        content = format!("{content}\n\n{resume}");
+    }
+    let request = ChatRequest {
+        agent_type: agent_type.clone(),
+        isolation_key: row.isolation_key,
+        project_id: row.project_id,
+        script_id: row.script_id,
+        content,
+        think: row.think,
+        think_level: row.think_level,
+    };
+    let Ok(agent_key) = agent_key_for(&agent_type) else {
+        toonflow_agent_jobs::finish_agent_run_task(
+            pool,
+            task_id,
+            "failed",
+            Some("未知 Agent 类型"),
+        )
+        .await;
+        return Ok(json!({"runId": run_id, "state": "failed"}));
+    };
+
+    let tokens = TokenService::new(
+        SecurityConfig::from_env().map_err(|error| format!("worker 缺少 JWT 配置：{error:?}"))?,
+    );
+    let state = ToonState::new(pool.clone(), tokens);
+    // 无头执行：发射器通道已关闭（send 静默丢弃），事件/增量/记忆
+    // 照常落库；前端经 run:active + 事件回放或会话尾随转发消费。
+    let emitter = WsEmitter::detached();
+    let target = LiveRunTarget {
+        msg_id: uuid::Uuid::new_v4().to_string(),
+        text_cid: uuid::Uuid::new_v4().to_string(),
+        run_id,
+    };
+    let (_abort_tx, abort_rx) = watch::channel(false);
+    let result = run_with_emitter(&state, &request, agent_key, &emitter, &target, abort_rx).await;
+
+    let final_state: String =
+        sqlx::query_scalar("SELECT state FROM toonflow.agent_runs WHERE id=$1")
+            .bind(run_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "failed".to_string());
+    let reason = match &result {
+        Ok(_) => None,
+        Err(error) => Some(error.as_str()),
+    };
+    toonflow_agent_jobs::finish_agent_run_task(pool, task_id, &final_state, reason).await;
+    Ok(json!({"runId": run_id, "state": final_state}))
+}
+
+#[cfg(test)]
+mod agent_job_database_tests {
+    use std::time::Duration;
+
+    use rust_toon_framework_database::{DatabaseConfig, connect, migrate};
+    use rust_toon_framework_security::{SecurityConfig, TokenService};
+    use serde_json::json;
+
+    use super::{execute_distributed_agent_run, recover_stale};
+    use crate::ToonState;
+    use crate::toonflow_agent_jobs::enqueue_agent_run;
+
+    /// 每个测试用独立 ID 段：用例并行运行，共享固定 ID 会互相删除数据。
+    const ENQUEUE_BASE: i64 = 9_751_000;
+    const RECOVER_BASE: i64 = 9_752_000;
+    const EXECUTE_BASE: i64 = 9_753_000;
+
+    async fn setup(base: i64) -> (sqlx::PgPool, ToonState) {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
+        let config = DatabaseConfig::new(url, 1, 5, Duration::from_secs(10)).unwrap();
+        let pool = connect(&config).await.unwrap();
+        migrate(&pool).await.unwrap();
+        let tokens = TokenService::new(
+            SecurityConfig::new(
+                "agent-job-test-secret-with-at-least-32b",
+                "test",
+                "test",
+                Duration::from_secs(60),
+            )
+            .unwrap(),
+        );
+        let state = ToonState::new(pool.clone(), tokens);
+        cleanup(&pool, base).await;
+        (pool, state)
+    }
+
+    async fn cleanup(pool: &sqlx::PgPool, base: i64) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM toonflow.distributed_jobs WHERE kind='toon.agent_run' AND payload->>'runId' IN ('{base}1','{base}2')"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM toonflow.tasks WHERE task_class='text' AND input->>'runId' IN ('{base}1','{base}2')"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM toonflow.agent_runs WHERE id IN ({base}1,{base}2)"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM toonflow.projects WHERE id = {base}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_project(pool: &sqlx::PgPool, base: i64) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO toonflow.projects(id,name,create_time,update_time) VALUES({base},'agent job test',0,0)"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_run(pool: &sqlx::PgPool, base: i64, run_id: i64, state: &str, cancel: bool) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO toonflow.agent_runs(id,agent_type,isolation_key,project_id,input,state,think,think_level,start_time,cancel_requested,lease_until)
+             VALUES({run_id},'scriptAgent','scriptAgent:{base}:project',{base},'hi','{state}',false,0,0,{cancel},now()-interval '5 minutes')"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// 入队：隐藏任务行 + 作业行幂等；同一运行重复入队复用同一作业。
+    #[tokio::test]
+    #[ignore = "run with script/test-database-migrations.sh"]
+    async fn enqueue_creates_hidden_task_and_is_idempotent() {
+        let base = ENQUEUE_BASE;
+        let (pool, _state) = setup(base).await;
+        seed_project(&pool, base).await;
+        seed_run(&pool, base, base + 1, "running", false).await;
+
+        let job_id = enqueue_agent_run(&pool, base + 1, base).await.unwrap();
+        let again = enqueue_agent_run(&pool, base + 1, base).await.unwrap();
+        assert_eq!(job_id, again, "重复入队必须复用同一作业");
+
+        let (task_class, task_state): (String, String) = sqlx::query_as(
+            "SELECT t.task_class,t.state FROM toonflow.tasks t
+             JOIN toonflow.distributed_jobs j ON j.task_id=t.id WHERE j.id=$1",
+        )
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(task_class, "text", "聊天入队使用任务页隐藏的 task_class");
+        assert_eq!(task_state, "running");
+        let (kind, attempts_max): (String, i32) =
+            sqlx::query_as("SELECT kind,max_attempts FROM toonflow.distributed_jobs WHERE id=$1")
+                .bind(job_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, "toon.agent_run");
+        assert_eq!(attempts_max, 3);
+        cleanup(&pool, base).await;
+    }
+
+    /// recover_stale 跳过有活跃作业的运行（生命周期归作业机制），
+    /// 无作业且租约过期的运行照旧判 interrupted。
+    #[tokio::test]
+    #[ignore = "run with script/test-database-migrations.sh"]
+    async fn recover_stale_skips_runs_with_live_agent_jobs() {
+        let base = RECOVER_BASE;
+        let (pool, state) = setup(base).await;
+        seed_project(&pool, base).await;
+        seed_run(&pool, base, base + 1, "running", false).await;
+        seed_run(&pool, base, base + 2, "running", false).await;
+        enqueue_agent_run(&pool, base + 1, base).await.unwrap();
+
+        recover_stale(&state).await;
+        let (with_job, without_job): (String, String) = sqlx::query_as(
+            "SELECT (SELECT state FROM toonflow.agent_runs WHERE id=$1),
+                    (SELECT state FROM toonflow.agent_runs WHERE id=$2)",
+        )
+        .bind(base + 1)
+        .bind(base + 2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(with_job, "running", "有活跃作业的运行不得被 sweep 终态化");
+        assert_eq!(
+            without_job, "interrupted",
+            "无作业且租约过期的运行照旧判中断"
+        );
+        cleanup(&pool, base).await;
+    }
+
+    /// 已请求取消的运行：worker 执行入口直接按 canceled 收尾（作业成功），
+    /// 不调用模型；终态后隐藏任务行同步落终态。
+    #[tokio::test]
+    #[ignore = "run with script/test-database-migrations.sh"]
+    async fn execute_finalizes_cancelled_runs_without_model_calls() {
+        let base = EXECUTE_BASE;
+        let (pool, _state) = setup(base).await;
+        seed_project(&pool, base).await;
+        seed_run(&pool, base, base + 1, "running", true).await;
+        let job_id = enqueue_agent_run(&pool, base + 1, base).await.unwrap();
+        let task_id: i64 =
+            sqlx::query_scalar("SELECT task_id FROM toonflow.distributed_jobs WHERE id=$1")
+                .bind(job_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let result = execute_distributed_agent_run(
+            &pool,
+            job_id,
+            task_id,
+            uuid::Uuid::new_v4(),
+            1,
+            json!({"runId": base + 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["state"], json!("canceled"));
+        let run_state: String =
+            sqlx::query_scalar("SELECT state FROM toonflow.agent_runs WHERE id=$1")
+                .bind(base + 1)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(run_state, "canceled");
+        let task_state: String = sqlx::query_scalar("SELECT state FROM toonflow.tasks WHERE id=$1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(task_state, "failed", "取消的运行以 failed 任务行收尾");
+        cleanup(&pool, base).await;
     }
 }

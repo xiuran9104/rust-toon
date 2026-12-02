@@ -7,6 +7,7 @@ mod toonflow;
 mod toonflow_agent_episode_scope;
 mod toonflow_agent_events;
 mod toonflow_agent_history;
+mod toonflow_agent_jobs;
 mod toonflow_agent_plan;
 mod toonflow_agent_read_tools;
 mod toonflow_agent_runtime;
@@ -80,6 +81,8 @@ use rust_toon_framework_database::PgPool;
 use rust_toon_framework_security::{TokenService, authenticate};
 use rust_toon_toon_api::ToonCapability;
 
+pub use toonflow_agent_jobs::AGENT_RUN_JOB_KIND;
+pub use toonflow_agents::execute_distributed_agent_run;
 pub use toonflow_agents::spawn_agent_event_retention;
 pub use toonflow_agents::spawn_agent_run_recovery;
 pub use toonflow_video::resume_interrupted_video_generations;
@@ -124,55 +127,16 @@ pub async fn cleanup_provider_video_temp_on_startup() -> Result<u64, String> {
     toonflow_storage::cleanup_provider_video_temp_on_startup().await
 }
 
-/// Mark only Gateway-owned in-process work as interrupted after a restart.
-/// Durable media tasks are deliberately excluded and remain owned by the
-/// worker lease/reaper protocol. Workflow runs and video generations that can
-/// be resumed (video.generate nodes, videos with a persisted provider task)
-/// are also excluded; `resume_interrupted_video_generations` and
-/// `resume_interrupted_workflow_runs` re-drive them after this repair.
+/// Startup repair for Gateway-owned in-process work. durable 第三阶段之后
+/// 运行时归属全部租约化：workflow 节点/运行、Agent 运行（toon.agent_run
+/// 作业）与已提交视频由 60 秒租约 sweep 与启动续跑认领（resume），不再在
+/// 这里批量终态化——多副本下无条件修复会误杀其他副本正在推进的运行。
+/// 这里只保留两类天然安全的行为：无活跃作业保护的任务行终态化（其作业
+/// 机制已确认死亡），以及未提交视频的失败兜底（provider 任务不存在，
+/// 租约 sweep 无法通过轮询恢复它们）。
 pub async fn repair_gateway_interrupted_state(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let mut repaired = 0_u64;
-    // Node executions that cannot be checkpointed (LLM tool loops, storyboard
-    // image jobs) still fail on restart. video.generate nodes are excluded:
-    // their videos resume via persisted provider tasks or durable quality
-    // jobs, and a resumed waiter re-attaches the node run.
-    let interrupted_nodes: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT id,workflow_run_id FROM toonflow.workflow_node_runs
-         WHERE state='running' AND node_type<>'video.generate'",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let node_ids = interrupted_nodes
-        .iter()
-        .map(|row| row.0)
-        .collect::<Vec<_>>();
-    let run_ids = interrupted_nodes
-        .iter()
-        .map(|row| row.1)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    if !node_ids.is_empty() {
-        repaired += sqlx::query("UPDATE toonflow.workflow_node_runs SET state='failed',error_reason='服务重启导致任务中断',finish_time=(extract(epoch from clock_timestamp())*1000)::bigint WHERE id=ANY($1) AND state='running'")
-            .bind(&node_ids)
-            .execute(&mut *tx).await?.rows_affected();
-        repaired += sqlx::query("UPDATE toonflow.workflow_runs SET state='failed',error_reason='服务重启导致任务中断',finish_time=(extract(epoch from clock_timestamp())*1000)::bigint WHERE id=ANY($1) AND state='running'")
-            .bind(&run_ids)
-            .execute(&mut *tx).await?.rows_affected();
-    }
-    repaired += sqlx::query("UPDATE toonflow.novels SET event_state=-1,error_reason='服务重启导致失败' WHERE event_state=0")
-        .execute(&mut *tx).await?.rows_affected();
-    repaired += sqlx::query("UPDATE toonflow.assets SET prompt_state='生成失败',prompt_error_reason='服务重启导致失败' WHERE prompt_state='生成中'")
-        .execute(&mut *tx).await?.rows_affected();
-    repaired += sqlx::query("UPDATE toonflow.images SET state='生成失败',error_reason='服务重启导致失败' WHERE state='生成中'")
-        .execute(&mut *tx).await?.rows_affected();
-    repaired += sqlx::query("UPDATE toonflow.storyboards SET state='生成失败',reason='服务重启导致失败' WHERE state='生成中'")
-        .execute(&mut *tx).await?.rows_affected();
-    repaired += sqlx::query("UPDATE toonflow.video_tracks SET state='生成失败',reason='服务重启导致失败' WHERE state='生成中'")
-        .execute(&mut *tx).await?.rows_affected();
-    repaired += sqlx::query("UPDATE toonflow.videos v SET state='生成失败',error_reason='服务重启导致失败' WHERE state='生成中' AND v.generation_context->'provider'->>'taskId' IS NULL AND NOT EXISTS(SELECT 1 FROM toonflow.distributed_jobs j WHERE j.kind='toon.video_quality' AND j.task_id::text=v.generation_context->'quality'->>'taskId' AND j.state IN ('queued','running','retry'))")
-        .execute(&mut *tx).await?.rows_affected();
     repaired += sqlx::query(
         "UPDATE toonflow.tasks tasks
          SET state='failed',reason='服务重启导致失败'
