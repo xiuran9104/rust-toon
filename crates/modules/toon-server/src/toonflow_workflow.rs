@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::FromRow;
 use tokio::task::AbortHandle;
+use tracing::info;
 
 pub use crate::toonflow_workflow_control::{cancel_node, cancel_run, latest_node_run, retry_node};
 pub use crate::toonflow_workflow_definition::{
@@ -427,7 +428,7 @@ pub async fn create_run(
         .await
         .map_err(|_| AppError::internal("failed to commit workflow run"))?;
     if request.auto_start {
-        schedule_workflow_run(state.clone(), run_id);
+        schedule_workflow_run(state.clone(), run_id, false);
     }
     Ok(Json(ApiResponse::new(CreateWorkflowRunResponse {
         id: run_id,
@@ -510,15 +511,53 @@ pub(crate) async fn recover_stale_node_runs(state: &ToonState) {
     .bind(time)
     .execute(&state.pool)
     .await;
-    let _ = sqlx::query(
-        "UPDATE toonflow.workflow_runs
-         SET state='failed',error_reason='服务重启导致任务中断',finish_time=$2
-         WHERE id=ANY($1) AND state='running'",
-    )
-    .bind(&run_ids)
-    .bind(time)
-    .execute(&state.pool)
-    .await;
+    // durable 第三阶段：节点回滚后按运行租约处置——运行租约同样过期
+    // （编排器已死）且未达续跑上限的运行认领并重驱动（断点续跑）；
+    // 运行租约新鲜的（编排器在本进程或另一副本存活，正观察该失败节点）
+    // 交给编排器按残余完成逻辑收尾，不越权终态化。
+    let mut resumed_runs = 0_u64;
+    for run_id in run_ids {
+        let claimed: Option<i64> = sqlx::query_scalar(
+            "UPDATE toonflow.workflow_runs
+             SET resume_count=resume_count+1,
+                 lease_until=now()+interval '300 seconds',heartbeat_at=$2
+             WHERE id=$1 AND state='running' AND cancel_requested=false
+               AND resume_count < 3
+               AND (lease_until IS NULL OR lease_until < clock_timestamp())
+             RETURNING id",
+        )
+        .bind(run_id)
+        .bind(time)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+        if let Some(run_id) = claimed {
+            resumed_runs += 1;
+            schedule_workflow_run(state.clone(), run_id, true);
+        } else {
+            // 认领失败（取消请求 / 达续跑上限）：按取消或失败收尾。
+            let _ = sqlx::query(
+                "UPDATE toonflow.workflow_runs
+                 SET state=CASE WHEN cancel_requested THEN 'cancelled' ELSE 'failed' END,
+                     error_reason=CASE WHEN cancel_requested THEN '用户取消工作流'
+                                       ELSE '服务重启导致任务中断' END,
+                     finish_time=$2
+                 WHERE id=$1 AND state='running'
+                   AND (lease_until IS NULL OR lease_until < clock_timestamp())",
+            )
+            .bind(run_id)
+            .bind(time)
+            .execute(&state.pool)
+            .await;
+        }
+    }
+    if resumed_runs > 0 {
+        info!(
+            resumed_runs,
+            stale_nodes = node_ids.len(),
+            "resumed workflow runs after stale nodes"
+        );
+    }
 }
 
 /// 长任务检查点（分镜出图循环、编排器轮询等）：续节点与运行租约，并返回
@@ -570,15 +609,45 @@ pub(crate) async fn renew_workflow_run_lease(
     Ok(row.map(|(cancel,)| cancel).unwrap_or(false))
 }
 
-/// 运行级回收：编排器任务死亡（panic/进程重启间隙）后，running 的运行不再
-/// 有租约续期，租约过期且无 running 节点时标记失败。节点级副作用回滚由
-/// recover_stale_node_runs 先行完成。
+/// 运行级回收：编排器任务死亡（panic/进程重启间隙）后，running/pending
+/// 的运行不再有租约续期。租约过期且无 running 节点的孤儿运行优先认领
+/// 续跑（resume_count 上限内），达上限或已请求取消才终态化；pending 的
+/// 运行（create_run 提交后 auto_start 未及执行）一并认领。
 pub(crate) async fn sweep_orphaned_workflow_runs(state: &ToonState) {
     let time = chrono::Utc::now().timestamp_millis();
+    // 先认领（CAS：仅租约过期/NULL 且未取消且未达上限的运行）。
+    let claimed: Vec<i64> = sqlx::query_scalar(
+        "UPDATE toonflow.workflow_runs
+         SET state='running',
+             resume_count=resume_count+1,
+             start_time=coalesce(start_time,$2),
+             lease_until=now()+interval '300 seconds',heartbeat_at=$2
+         WHERE state IN('running','pending')
+           AND cancel_requested=false
+           AND resume_count < 3
+           AND (lease_until IS NULL OR lease_until < clock_timestamp())
+           AND NOT EXISTS(SELECT 1 FROM toonflow.workflow_node_runs nr
+                           WHERE nr.workflow_run_id=toonflow.workflow_runs.id
+                             AND nr.state='running')
+         RETURNING id",
+    )
+    .bind(time)
+    .bind(time)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    for run_id in claimed {
+        schedule_workflow_run(state.clone(), run_id, true);
+    }
+    // 认领失败的（取消请求/达上限）：终态化。
     let _ = sqlx::query(
         "UPDATE toonflow.workflow_runs r
-         SET state='failed',error_reason='服务重启导致任务中断',finish_time=$1
-         WHERE r.state='running' AND r.lease_until IS NOT NULL AND r.lease_until < clock_timestamp()
+         SET state=CASE WHEN r.cancel_requested THEN 'cancelled' ELSE 'failed' END,
+             error_reason=CASE WHEN r.cancel_requested THEN '用户取消工作流'
+                               ELSE '服务重启导致任务中断' END,
+             finish_time=$1
+         WHERE r.state IN('running','pending')
+           AND (r.lease_until IS NULL OR r.lease_until < clock_timestamp())
            AND NOT EXISTS(SELECT 1 FROM toonflow.workflow_node_runs nr
                            WHERE nr.workflow_run_id=r.id AND nr.state='running')",
     )
@@ -692,17 +761,27 @@ async fn claim_node_run(
             "workflow node run has already started",
         ));
     }
-    sqlx::query(
+    // durable 第三阶段：取消/终态守卫——并发取消端点先落终态时，
+    // 认领不得把已取消的运行复活回 running（cancel_requested=false 重置
+    // 只允许发生在真正 pending/running 的运行上）。
+    let run_claimed = sqlx::query(
         "UPDATE toonflow.workflow_runs
          SET state='running',error_reason=NULL,start_time=coalesce(start_time,$2),finish_time=NULL,
              lease_until=now()+interval '300 seconds',heartbeat_at=$2,cancel_requested=false
-         WHERE id=$1",
+         WHERE id=$1 AND state IN('pending','running') AND cancel_requested=false",
     )
     .bind(workflow_run_id)
     .bind(time)
     .execute(&mut *transaction)
     .await
     .map_err(|_| AppError::internal("failed to start workflow run"))?;
+    if run_claimed.rows_affected() != 1 {
+        transaction
+            .rollback()
+            .await
+            .map_err(|_| AppError::internal("failed to roll back workflow node claim"))?;
+        return Err(AppError::bad_request("workflow run has been cancelled"));
+    }
     transaction
         .commit()
         .await
@@ -778,9 +857,11 @@ async fn launch_storyboard_node(
             "workflow node run is no longer active",
         ));
     }
+    // jsonb 合并而非整体覆盖：保留 nodeInputs/requestedNodeIds 等
+    // 编排配置，断点续跑重驱动时下游节点的输入才不会丢。
     sqlx::query(
         "UPDATE toonflow.workflow_runs
-         SET input=$2,output=NULL
+         SET input=toonflow.workflow_runs.input || $2,output=NULL
          WHERE id=$1",
     )
     .bind(row.0)
@@ -867,6 +948,9 @@ enum PreparedNodeExecution {
         jobs: Vec<toonflow_video::WorkflowVideoJob>,
         concurrency: usize,
         video_ids: Vec<i64>,
+        /// 续跑时已提交在途（由轮询器接管）的视频：作业完成后继续等待
+        /// 它们到终态再汇总节点结果。
+        carried_in_flight: Vec<i64>,
     },
 }
 
@@ -1035,6 +1119,7 @@ async fn launch_standard_node(
                     PreparedNodeExecution::Video {
                         jobs,
                         concurrency: video_input.concurrent_count,
+                        carried_in_flight: video_input.carried_in_flight.clone(),
                         video_ids: video_input.video_ids,
                     },
                     total,
@@ -1219,6 +1304,7 @@ async fn launch_standard_node(
             PreparedNodeExecution::Video {
                 jobs,
                 concurrency,
+                carried_in_flight,
                 video_ids,
             } => {
                 let summary = toonflow_video::run_workflow_video_generation(
@@ -1229,10 +1315,45 @@ async fn launch_standard_node(
                     node_run_id,
                 )
                 .await;
-                if summary.failed == 0 {
-                    Ok(json!({"total":summary.total,"succeeded":summary.succeeded,"failed":summary.failed,"videoIds":summary.video_ids}))
+                // 断点续跑：已提交在途的视频由轮询器独立推进，作业完成后
+                // 等待它们到终态（上限 20 分钟，超时按失败汇总）。
+                if !carried_in_flight.is_empty() {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
+                    loop {
+                        let states = sqlx::query_scalar::<_, String>(
+                            "SELECT coalesce(state,'') FROM toonflow.videos WHERE id=ANY($1)",
+                        )
+                        .bind(&carried_in_flight)
+                        .fetch_all(&task_state.pool)
+                        .await
+                        .unwrap_or_default();
+                        if states.len() == carried_in_flight.len()
+                            && states.iter().all(|state| state != "生成中")
+                        {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+                // 汇总以库内终态为准（续跑时部分视频不在本轮作业集内）。
+                let counts: Option<(i64, i64)> = sqlx::query_as(
+                    "SELECT count(*),count(*) FILTER (WHERE state='生成成功')
+                     FROM toonflow.videos WHERE id=ANY($1)",
+                )
+                .bind(&video_ids)
+                .fetch_one(&task_state.pool)
+                .await
+                .ok();
+                let (total, succeeded) = counts.unwrap_or((video_ids.len() as i64, summary.succeeded as i64));
+                let failed = total - succeeded;
+                if failed == 0 {
+                    Ok(json!({"total":total,"succeeded":succeeded,"failed":0,"videoIds":video_ids}))
                 } else {
-                    Err(format!("{} 个视频生成失败（任务：{:?}）", summary.failed, video_ids))
+                    Err(format!("{} 个视频生成失败（任务：{:?}）", failed, video_ids))
                 }
             }
         };
@@ -1392,7 +1513,7 @@ async fn fail_orchestrated_node(
     .await;
 }
 
-async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
+async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64, resumed: bool) {
     let loaded = sqlx::query_as::<_, (i64, i64, Value, Value)>(
         "SELECT r.project_id,r.script_id,r.input,d.definition
          FROM toonflow.workflow_runs r
@@ -1427,23 +1548,38 @@ async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
     };
     let mut outputs = HashMap::<String, Value>::new();
     for node_id in execution_order {
-        let run_state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM toonflow.workflow_runs WHERE id=$1")
+        let run_row: Option<(String, bool)> =
+            sqlx::query_as("SELECT state,cancel_requested FROM toonflow.workflow_runs WHERE id=$1")
                 .bind(workflow_run_id)
                 .fetch_optional(&state.pool)
                 .await
                 .unwrap_or(None);
-        if run_state
-            .as_deref()
-            .is_some_and(|value| matches!(value, "cancelled" | "failed" | "success"))
-        {
+        let Some((run_state, cancel_requested)) = run_row else {
+            break;
+        };
+        if matches!(run_state.as_str(), "cancelled" | "failed" | "success") {
+            break;
+        }
+        // durable 第三阶段：编排器死亡期间收到的取消请求（cancel 端点只置
+        // 标志、终态由本编排器收尾，与观察循环内的取消分支同语义）。
+        if cancel_requested {
+            let time = chrono::Utc::now().timestamp_millis();
+            let _ = sqlx::query(
+                "UPDATE toonflow.workflow_runs
+                 SET state='cancelled',error_reason='用户取消工作流',finish_time=$2
+                 WHERE id=$1 AND state='running'",
+            )
+            .bind(workflow_run_id)
+            .bind(time)
+            .execute(&state.pool)
+            .await;
             break;
         }
         let Some(node) = workflow.nodes.iter().find(|node| node.id == node_id) else {
             continue;
         };
-        let node_run = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id,state FROM toonflow.workflow_node_runs
+        let node_run = sqlx::query_as::<_, (i64, String, i32, Value)>(
+            "SELECT id,state,attempt,input FROM toonflow.workflow_node_runs
              WHERE workflow_run_id=$1 AND node_id=$2 ORDER BY attempt DESC LIMIT 1",
         )
         .bind(workflow_run_id)
@@ -1451,11 +1587,36 @@ async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
         .fetch_optional(&state.pool)
         .await
         .unwrap_or(None);
-        let Some((node_run_id, node_state)) = node_run else {
+        let Some((mut node_run_id, mut node_state, _attempt, node_input)) = node_run else {
             continue;
         };
         if node_state == "skipped" {
             continue;
+        }
+        // 断点续跑：上一进程死在失败节点上时，续跑编排器以新 attempt
+        // 重试一次该节点（输入沿用持久化值——video.generate 的
+        // video_ids 复用即靠它防重复计费）；仍失败则退出交给人工。
+        let mut relaunch_attempted = false;
+        if resumed && node_state == "failed" {
+            let new_id: Option<i64> = sqlx::query_scalar(
+                "INSERT INTO toonflow.workflow_node_runs
+                 (workflow_run_id,node_id,node_type,attempt,state,input,retry_of_id,create_time)
+                 SELECT $1,node_id,node_type,attempt+1,'pending',input,$3,$4
+                 FROM toonflow.workflow_node_runs WHERE id=$2
+                 RETURNING id",
+            )
+            .bind(workflow_run_id)
+            .bind(node_run_id)
+            .bind(node_run_id)
+            .bind(chrono::Utc::now().timestamp_millis())
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+            if let Some(new_id) = new_id {
+                node_run_id = new_id;
+                node_state = "pending".to_string();
+                relaunch_attempted = true;
+            }
         }
         if node_state == "success" {
             // A run resumed after a Gateway restart rebuilds upstream outputs
@@ -1485,16 +1646,22 @@ async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
                         .map(|output| (edge.source.clone(), output))
                 })
                 .collect::<serde_json::Map<_, _>>();
-            let input = match orchestrated_node_input(
-                &state.pool,
-                project_id,
-                script_id,
-                node,
-                &run_input,
-                Value::Object(upstream_outputs),
-            )
-            .await
-            {
+            // 断点续跑重试：沿用上一轮持久化输入（video.generate 的
+            // video_ids 复用、防重复计费依赖它），全新节点仍走编排输入。
+            let input = if relaunch_attempted {
+                Ok(node_input)
+            } else {
+                orchestrated_node_input(
+                    &state.pool,
+                    project_id,
+                    script_id,
+                    node,
+                    &run_input,
+                    Value::Object(upstream_outputs),
+                )
+                .await
+            };
+            let input = match input {
                 Ok(input) => input,
                 Err(reason) => {
                     fail_orchestrated_node(&state.pool, workflow_run_id, node_run_id, &reason)
@@ -1529,18 +1696,24 @@ async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
                 }
                 Ok(None) | Err(_) => break,
                 _ => {
-                    // 编排器持有运行与当前节点的租约（500ms tick 续期）；
-                    // 收到取消请求时收尾运行并中止节点任务（业务行已由
-                    // cancel 端点的事务先行清理）。
-                    let _ = sqlx::query(
-                        "UPDATE toonflow.workflow_node_runs
-                         SET lease_until=now()+interval '300 seconds',heartbeat_at=$2
-                         WHERE id=$1 AND state='running'",
-                    )
-                    .bind(node_run_id)
-                    .bind(chrono::Utc::now().timestamp_millis())
-                    .execute(&state.pool)
-                    .await;
+                    // 编排器持有运行租约（500ms tick 续期）；节点租约只在本
+                    // 进程确实持有执行体（waiter/任务）时续期——否则孤儿节点
+                    // 的租约会被本进程无限续命，sweep 永远无法认领。
+                    let locally_owned = active_node_runs()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains_key(&node_run_id);
+                    if locally_owned {
+                        let _ = sqlx::query(
+                            "UPDATE toonflow.workflow_node_runs
+                             SET lease_until=now()+interval '300 seconds',heartbeat_at=$2
+                             WHERE id=$1 AND state='running'",
+                        )
+                        .bind(node_run_id)
+                        .bind(chrono::Utc::now().timestamp_millis())
+                        .execute(&state.pool)
+                        .await;
+                    }
                     let cancel = renew_workflow_run_lease(&state.pool, workflow_run_id)
                         .await
                         .unwrap_or(false);
@@ -1591,24 +1764,45 @@ async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
     // run update is left 'running' with every node terminal. Finish it here;
     // failure/cancel paths already moved the run out of 'running', so this
     // only repairs the residual success case.
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM toonflow.workflow_node_runs WHERE workflow_run_id=$1 AND state IN('pending','blocked','running')",
+    // 残余完成修复：仅当所有节点的最新 attempt 都 success/skipped 时才标
+    // success；存在 failed/cancelled 最新行（上一进程死在失败收尾与运行
+    // 收尾之间）时按失败收尾，绝不把带失败节点的运行误标成功。
+    let (remaining, terminal_failures): (i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE nr.state IN('pending','blocked','running')),
+            count(*) FILTER (WHERE nr.state IN('failed','cancelled'))
+         FROM toonflow.workflow_node_runs nr
+         WHERE nr.workflow_run_id=$1
+           AND nr.attempt=(SELECT max(n2.attempt) FROM toonflow.workflow_node_runs n2
+                           WHERE n2.workflow_run_id=$1 AND n2.node_id=nr.node_id)",
     )
     .bind(workflow_run_id)
     .fetch_one(&state.pool)
     .await
-    .unwrap_or(1);
+    .unwrap_or((1, 0));
     if remaining == 0 {
         let time = chrono::Utc::now().timestamp_millis();
-        let _ = sqlx::query(
-            "UPDATE toonflow.workflow_runs
-             SET state='success',error_reason=NULL,finish_time=$2
-             WHERE id=$1 AND state='running'",
-        )
-        .bind(workflow_run_id)
-        .bind(time)
-        .execute(&state.pool)
-        .await;
+        if terminal_failures == 0 {
+            let _ = sqlx::query(
+                "UPDATE toonflow.workflow_runs
+                 SET state='success',error_reason=NULL,finish_time=$2
+                 WHERE id=$1 AND state='running'",
+            )
+            .bind(workflow_run_id)
+            .bind(time)
+            .execute(&state.pool)
+            .await;
+        } else {
+            let _ = sqlx::query(
+                "UPDATE toonflow.workflow_runs
+                 SET state='failed',error_reason='存在失败的节点',finish_time=$2
+                 WHERE id=$1 AND state='running'",
+            )
+            .bind(workflow_run_id)
+            .bind(time)
+            .execute(&state.pool)
+            .await;
+        }
     }
     active_workflow_runs()
         .lock()
@@ -1616,11 +1810,19 @@ async fn orchestrate_workflow_run(state: ToonState, workflow_run_id: i64) {
         .remove(&workflow_run_id);
 }
 
-fn schedule_workflow_run(state: ToonState, workflow_run_id: i64) {
+fn schedule_workflow_run(state: ToonState, workflow_run_id: i64, resumed: bool) {
+    // 同进程幂等：sweep 认领与启动续跑竞争时，已在编排的运行不重复驱动。
+    if active_workflow_runs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&workflow_run_id)
+    {
+        return;
+    }
     let (start_tx, start_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
         let _ = start_rx.await;
-        orchestrate_workflow_run(state, workflow_run_id).await;
+        orchestrate_workflow_run(state, workflow_run_id, resumed).await;
     });
     active_workflow_runs()
         .lock()
@@ -1664,14 +1866,28 @@ fn spawn_video_node_waiter(pool: &PgPool, node_run_id: i64, workflow_run_id: i64
             .bind(time)
             .execute(&pool)
             .await;
-            let node_state: Option<String> =
-                sqlx::query_scalar("SELECT state FROM toonflow.workflow_node_runs WHERE id=$1")
-                    .bind(node_run_id)
-                    .fetch_optional(&pool)
-                    .await
-                    .unwrap_or(None);
-            if node_state.as_deref() != Some("running") {
+            let node_row: Option<(String, bool)> = sqlx::query_as(
+                "SELECT nr.state,r.cancel_requested
+                 FROM toonflow.workflow_node_runs nr
+                 JOIN toonflow.workflow_runs r ON r.id=nr.workflow_run_id
+                 WHERE nr.id=$1",
+            )
+            .bind(node_run_id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or(None);
+            let Some((node_state, cancel_requested)) = node_row else {
                 break;
+            };
+            // 取消端点负责业务行回滚与终态行。cancel_requested 已置但终态
+            // 未落时保持观察（等待取消端点事务收尾），否则直接退出——
+            // 非 running 的行由 finish 的 running 守卫自动兜底。
+            if node_state != "running" {
+                break;
+            }
+            if cancel_requested {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
             }
             let states = sqlx::query_scalar::<_, String>(
                 "SELECT coalesce(state,'') FROM toonflow.videos WHERE id=ANY($1)",
@@ -1721,35 +1937,46 @@ fn spawn_video_node_waiter(pool: &PgPool, node_run_id: i64, workflow_run_id: i64
     let _ = start_tx.send(());
 }
 
-/// Re-drive workflow runs left 'running' by a previous Gateway process. Node
-/// types without checkpoints were already failed by the startup repair; a
-/// surviving run either waits on a video.generate node (re-attached here) or
-/// continues from its first non-terminal node, rebuilding upstream outputs
-/// from the persisted node rows. Called once during Gateway startup.
+/// Re-drive workflow runs left 'running' by a dead Gateway process. durable
+/// 第三阶段：多副本安全——只认领运行租约已过期（或从未持有）的运行；
+/// 租约新鲜的运行归另一存活副本所有。认领到的运行：重挂 video.generate
+/// 等待器（已提交视频不重复计费）并从第一个非终态节点续跑。启动时调用。
 pub async fn resume_interrupted_workflow_runs(state: &ToonState) -> u64 {
+    let claimed: Vec<i64> = sqlx::query_scalar(
+        "UPDATE toonflow.workflow_runs
+         SET lease_until=now()+interval '300 seconds',
+             heartbeat_at=$1,
+             resume_count=resume_count+1
+         WHERE state='running'
+           AND cancel_requested=false
+           AND resume_count < 3
+           AND (lease_until IS NULL OR lease_until < clock_timestamp())
+         RETURNING id",
+    )
+    .bind(chrono::Utc::now().timestamp_millis())
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    if claimed.is_empty() {
+        return 0;
+    }
     let running_video_nodes: Vec<(i64, i64, Value)> = sqlx::query_as(
         "SELECT nr.id,nr.workflow_run_id,nr.input
          FROM toonflow.workflow_node_runs nr
-         JOIN toonflow.workflow_runs r ON r.id=nr.workflow_run_id
          WHERE nr.state='running' AND nr.node_type='video.generate'
-           AND r.state='running'",
+           AND nr.workflow_run_id=ANY($1)",
     )
+    .bind(&claimed)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
     for (node_run_id, workflow_run_id, input) in running_video_nodes {
         spawn_video_node_waiter(&state.pool, node_run_id, workflow_run_id, input);
     }
-    let run_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM toonflow.workflow_runs WHERE state='running'")
-            .fetch_all(&state.pool)
-            .await
-            .unwrap_or_default();
-    let resumed = run_ids.len() as u64;
-    for run_id in run_ids {
-        schedule_workflow_run(state.clone(), run_id);
+    for run_id in &claimed {
+        schedule_workflow_run(state.clone(), *run_id, true);
     }
-    resumed
+    claimed.len() as u64
 }
 
 pub async fn start_node(
@@ -2204,25 +2431,33 @@ mod workflow_lease_database_tests {
 
     #[tokio::test]
     #[ignore = "run with script/test-database-migrations.sh"]
-    async fn stale_sweep_fails_expired_nodes_and_rolls_back_side_effects() {
+    async fn stale_sweep_fails_expired_nodes_and_claims_run_for_resume() {
         let (pool, state, ids) = state_with_base(9_610_000).await;
         seed(&pool, &ids).await;
 
-        // 过期租约的 running 节点：清扫后节点 failed、分镜回滚为「生成失败」。
+        // 过期租约的 running 节点：清扫后节点 failed、分镜回滚为「生成失败」；
+        // 运行被认领续跑（resume_count+1），不再由 sweep 直接终态化——
+        // 断点续跑交给认领后的编排器。
         sqlx::query("UPDATE toonflow.workflow_node_runs SET state='running',lease_until=now()-interval '5 minutes',start_time=0 WHERE id=$1")
             .bind(ids.node).execute(&pool).await.unwrap();
         recover_stale_node_runs(&state).await;
-        let (node_state, storyboard_state): (String, String) = sqlx::query_as(
+        let (node_state, storyboard_state, resume_count): (String, String, i32) = sqlx::query_as(
             "SELECT (SELECT state FROM toonflow.workflow_node_runs WHERE id=$1),
-                    (SELECT coalesce(state,'') FROM toonflow.storyboards WHERE id=$2)",
+                    (SELECT coalesce(state,'') FROM toonflow.storyboards WHERE id=$2),
+                    (SELECT resume_count FROM toonflow.workflow_runs WHERE id=$3)",
         )
         .bind(ids.node)
         .bind(ids.storyboard)
+        .bind(ids.run)
         .fetch_one(&pool)
         .await
         .unwrap();
         assert_eq!(node_state, "failed");
         assert_eq!(storyboard_state, "生成失败");
+        assert!(
+            resume_count >= 1,
+            "stale node must claim its run for resume"
+        );
 
         // 无租约旧行的回退判定：start_time 新鲜不判 stale，超过阈值的判 stale。
         sqlx::query("DELETE FROM toonflow.storyboards WHERE id=$1")
@@ -2264,6 +2499,29 @@ mod workflow_lease_database_tests {
             "无租约且超过时间阈值的行必须判 stale"
         );
 
+        // 续跑上限：resume_count 达到 3 的运行不再认领，sweep 直接终态化。
+        sqlx::query("UPDATE toonflow.storyboards SET state='生成中' WHERE id=$1")
+            .bind(ids.storyboard)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE toonflow.workflow_node_runs SET state='running',lease_until=now()-interval '5 minutes',start_time=0 WHERE id=$1")
+            .bind(ids.node).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE toonflow.workflow_runs SET resume_count=3,lease_until=now()-interval '5 minutes' WHERE id=$1")
+            .bind(ids.run).execute(&pool).await.unwrap();
+        recover_stale_node_runs(&state).await;
+        let (capped_node, capped_run): (String, String) = sqlx::query_as(
+            "SELECT (SELECT state FROM toonflow.workflow_node_runs WHERE id=$1),
+                    (SELECT state FROM toonflow.workflow_runs WHERE id=$2)",
+        )
+        .bind(ids.node)
+        .bind(ids.run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capped_node, "failed");
+        assert_eq!(capped_run, "failed", "续跑上限达到后孤儿运行必须终态化");
+
         cleanup(&pool, &ids).await;
     }
 
@@ -2291,21 +2549,53 @@ mod workflow_lease_database_tests {
         .execute(&pool)
         .await
         .unwrap();
+        // 认领优先：孤儿运行（编排器死亡）在续跑上限内被认领重驱动，
+        // 不再直接失败；租约有效的兄弟运行不受影响。
         sweep_orphaned_workflow_runs(&state).await;
-        let states: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id,state FROM toonflow.workflow_runs WHERE id IN ($1,$2) ORDER BY id",
-        )
-        .bind(ids.run)
-        .bind(ids.other_run)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        let (claimed_state, claimed_resumes): (String, i32) =
+            sqlx::query_as("SELECT state,resume_count FROM toonflow.workflow_runs WHERE id=$1")
+                .bind(ids.run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let _ = claimed_state;
+        assert!(
+            claimed_resumes >= 1,
+            "orphan run must be claimed for resume within the cap"
+        );
+        let other_state: String =
+            sqlx::query_scalar("SELECT state FROM toonflow.workflow_runs WHERE id=$1")
+                .bind(ids.other_run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(other_state, "running", "租约有效的运行不受清扫影响");
+
+        // 达上限后：孤儿清扫终态化。
+        sqlx::query("UPDATE toonflow.workflow_runs SET resume_count=3,lease_until=now()-interval '5 minutes' WHERE id=$1")
+            .bind(ids.run).execute(&pool).await.unwrap();
+        sweep_orphaned_workflow_runs(&state).await;
+        let capped: String =
+            sqlx::query_scalar("SELECT state FROM toonflow.workflow_runs WHERE id=$1")
+                .bind(ids.run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(capped, "failed", "续跑上限达到后孤儿运行必须终态化");
+
+        // 取消请求：认领分支跳过，清扫按 cancelled 收尾。
+        sqlx::query("UPDATE toonflow.workflow_runs SET state='running',resume_count=0,lease_until=now()-interval '5 minutes',cancel_requested=true WHERE id=$1")
+            .bind(ids.run).execute(&pool).await.unwrap();
+        sweep_orphaned_workflow_runs(&state).await;
+        let cancelled: String =
+            sqlx::query_scalar("SELECT state FROM toonflow.workflow_runs WHERE id=$1")
+                .bind(ids.run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(
-            states,
-            vec![
-                (ids.run, "failed".to_string()),
-                (ids.other_run, "running".to_string())
-            ]
+            cancelled, "cancelled",
+            "取消请求的孤儿运行必须按 cancelled 收尾"
         );
 
         cleanup(&pool, &ids).await;

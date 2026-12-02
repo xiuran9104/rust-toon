@@ -323,25 +323,38 @@ pub async fn resume_interrupted_video_generations(pool: &sqlx::PgPool) -> u64 {
     .unwrap_or_default();
     let resumed = rows.len() as u64;
     for (video_id, project_id, model, task_id) in rows {
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            let Some(_generation_task_permit) = acquire_video_generation_task().await else {
-                mark_video_generation_failed(&pool, video_id, "视频生成任务控制不可用".into())
-                    .await;
-                return;
-            };
-            match ai_client::video_poll_task(&pool, &model, &task_id).await {
-                Ok(url) => {
-                    finalize_video_with_visual_qc_retries(&pool, video_id, project_id, &model, url)
-                        .await;
-                }
-                Err(reason) => {
-                    mark_video_generation_failed(&pool, video_id, reason).await;
-                }
-            }
-        });
+        spawn_video_resume_poller(pool, video_id, project_id, &model, &task_id);
     }
     resumed
+}
+
+/// 为已提交供应商任务的视频挂独立轮询任务（provider 任务持久化在
+/// generation_context，进程死亡后重挂即续跑；不重复提交，不重复计费）。
+pub(crate) fn spawn_video_resume_poller(
+    pool: &sqlx::PgPool,
+    video_id: i64,
+    project_id: i64,
+    model: &str,
+    task_id: &str,
+) {
+    let pool = pool.clone();
+    let model = model.to_string();
+    let task_id = task_id.to_string();
+    tokio::spawn(async move {
+        let Some(_generation_task_permit) = acquire_video_generation_task().await else {
+            mark_video_generation_failed(&pool, video_id, "视频生成任务控制不可用".into()).await;
+            return;
+        };
+        match ai_client::video_poll_task(&pool, &model, &task_id).await {
+            Ok(url) => {
+                finalize_video_with_visual_qc_retries(&pool, video_id, project_id, &model, url)
+                    .await;
+            }
+            Err(reason) => {
+                mark_video_generation_failed(&pool, video_id, reason).await;
+            }
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -1557,6 +1570,12 @@ pub(crate) struct WorkflowVideoInput {
     pub audio: bool,
     #[serde(default)]
     pub video_ids: Vec<i64>,
+    /// 断点续跑记账：上一轮已成功/已提交在途的视频数（serde(skip)——
+    /// 不落节点输入，仅用于本轮执行汇总）。
+    #[serde(skip)]
+    pub carried_success: Option<usize>,
+    #[serde(skip)]
+    pub carried_in_flight: Vec<i64>,
 }
 
 fn workflow_video_concurrency() -> usize {
@@ -1587,10 +1606,8 @@ pub(crate) struct WorkflowVideoJob {
 
 #[derive(Default)]
 pub(crate) struct WorkflowVideoSummary {
-    pub total: usize,
     pub succeeded: usize,
     pub failed: usize,
-    pub video_ids: Vec<i64>,
 }
 
 pub(crate) async fn prepare_workflow_video_generation(
@@ -1599,6 +1616,82 @@ pub(crate) async fn prepare_workflow_video_generation(
     script_id: i64,
     input: &mut WorkflowVideoInput,
 ) -> Result<Vec<WorkflowVideoJob>, AppError> {
+    // 断点续跑：节点重驱动时保留上一轮持久化的 video_ids——已成功的跳过、
+    // 已提交的挂轮询器、未提交/失败的复用行重新提交；绝不重复插入新视频行
+    // （重复计费）。空 video_ids 仍走全新生成路径（手动 retry 语义）。
+    let mut carried_success: usize = 0;
+    let mut carried_in_flight: Vec<i64> = Vec::new();
+    if !input.video_ids.is_empty() {
+        let prior = sqlx::query_as::<_, (i64, i64, String, bool)>(
+            "SELECT id,coalesce(video_track_id,0),state,
+                    (generation_context->'provider'->>'taskId') IS NOT NULL
+             FROM toonflow.videos WHERE id=ANY($1) ORDER BY id",
+        )
+        .bind(&input.video_ids)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| AppError::internal("failed to load resumable workflow videos"))?;
+        let mut reused: Vec<i64> = Vec::new();
+        for (video_id, _track_id, state, submitted) in &prior {
+            match state.as_str() {
+                "生成成功" => carried_success += 1,
+                "生成中" if *submitted => carried_in_flight.push(*video_id),
+                _ => {
+                    // 生成失败或未提交即中断：复用该行重新提交。
+                    let _ = sqlx::query(
+                        "UPDATE toonflow.videos
+                         SET state='生成中',error_reason=NULL
+                         WHERE id=$1 AND state<>'生成成功'",
+                    )
+                    .bind(*video_id)
+                    .execute(pool)
+                    .await;
+                    reused.push(*video_id);
+                }
+            }
+        }
+        for video_id in &carried_in_flight {
+            let row: Option<(i64, String, String)> = sqlx::query_as(
+                "SELECT project_id,
+                        generation_context->'provider'->>'model',
+                        generation_context->'provider'->>'taskId'
+                 FROM toonflow.videos WHERE id=$1",
+            )
+            .bind(video_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| AppError::internal("failed to load submitted workflow video"))?
+            .filter(|triple: &(i64, String, String)| !triple.1.is_empty() && !triple.2.is_empty());
+            if let Some((owner_project, model, task_id)) = row {
+                spawn_video_resume_poller(pool, *video_id, owner_project, &model, &task_id);
+            } else {
+                // 提交元数据缺失：退回重提交队列。
+                let _ = sqlx::query(
+                    "UPDATE toonflow.videos
+                     SET state='生成中',error_reason=NULL
+                     WHERE id=$1 AND state='生成中'",
+                )
+                .bind(video_id)
+                .execute(pool)
+                .await;
+                reused.push(*video_id);
+            }
+        }
+        input.carried_success = Some(carried_success);
+        input.carried_in_flight = carried_in_flight.clone();
+        if reused.is_empty() {
+            // 没有需要重新提交的视频：本轮作业集为空，执行方只等待
+            // 在途轮询器并按库内终态汇总。
+            input.video_ids = prior.iter().map(|(id, ..)| *id).collect();
+            return Ok(Vec::new());
+        }
+        // 仅保留需要重新提交的视频 id 供下方轨道复用。
+        let reused_set: std::collections::HashSet<i64> = reused.into_iter().collect();
+        input.video_ids.retain(|id| reused_set.contains(id));
+        if input.video_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
     let settings: Option<(Option<i64>, String, String)> =
         sqlx::query_as("SELECT video_model,mode,video_ratio FROM toonflow.projects WHERE id=$1")
             .bind(project_id)
@@ -1746,28 +1839,60 @@ pub(crate) async fn prepare_workflow_video_generation(
         .map_err(|_| AppError::internal("failed to begin workflow video creation"))?;
     let mut jobs = Vec::with_capacity(prepared_jobs.len());
     for mut job in prepared_jobs {
-        let id: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO toonflow.videos(state,script_id,project_id,video_track_id,time)
-             SELECT '生成中',$1,$2,$3,$4
-             WHERE EXISTS(
-               SELECT 1 FROM toonflow.video_tracks
-               WHERE id=$3 AND project_id=$2 AND script_id=$1
-             )
-             RETURNING id",
-        )
-        .bind(script_id)
-        .bind(project_id)
-        .bind(job.track_id)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|_| AppError::internal("failed to create workflow video"))?;
-        let Some(id) = id else {
-            transaction
-                .rollback()
+        // 续跑模式：该轨道已有可重提交的视频行则复用（不新增行）。
+        let resumed_id = if !input.video_ids.is_empty() {
+            sqlx::query_scalar(
+                "SELECT id FROM toonflow.videos
+                 WHERE id=ANY($1) AND video_track_id=$2
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(&input.video_ids)
+            .bind(job.track_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| AppError::internal("failed to reuse workflow video"))?
+        } else {
+            None
+        };
+        let id = match resumed_id {
+            Some(id) => {
+                sqlx::query(
+                    "UPDATE toonflow.videos
+                     SET state='生成中',error_reason=NULL,time=$2
+                     WHERE id=$1",
+                )
+                .bind(id)
+                .bind(chrono::Utc::now().timestamp_millis())
+                .execute(&mut *transaction)
                 .await
-                .map_err(|_| AppError::internal("failed to roll back workflow video creation"))?;
-            return Err(AppError::not_found("video track not found"));
+                .map_err(|_| AppError::internal("failed to reuse workflow video"))?;
+                id
+            }
+            None => {
+                let id: Option<i64> = sqlx::query_scalar(
+                    "INSERT INTO toonflow.videos(state,script_id,project_id,video_track_id,time)
+                     SELECT '生成中',$1,$2,$3,$4
+                     WHERE EXISTS(
+                       SELECT 1 FROM toonflow.video_tracks
+                       WHERE id=$3 AND project_id=$2 AND script_id=$1
+                     )
+                     RETURNING id",
+                )
+                .bind(script_id)
+                .bind(project_id)
+                .bind(job.track_id)
+                .bind(chrono::Utc::now().timestamp_millis())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|_| AppError::internal("failed to create workflow video"))?;
+                let Some(id) = id else {
+                    transaction.rollback().await.map_err(|_| {
+                        AppError::internal("failed to roll back workflow video creation")
+                    })?;
+                    return Err(AppError::not_found("video track not found"));
+                };
+                id
+            }
         };
         job.id = id;
         jobs.push(job);
@@ -1911,11 +2036,7 @@ pub(crate) async fn run_workflow_video_generation(
     concurrent_count: usize,
     node_run_id: i64,
 ) -> WorkflowVideoSummary {
-    let mut summary = WorkflowVideoSummary {
-        total: jobs.len(),
-        video_ids: jobs.iter().map(|job| job.id).collect(),
-        ..Default::default()
-    };
+    let mut summary = WorkflowVideoSummary::default();
     let concurrency = concurrent_count.clamp(1, 10);
     let track_ranks = jobs
         .iter()
