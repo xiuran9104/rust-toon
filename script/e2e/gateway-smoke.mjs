@@ -327,11 +327,48 @@ async function workflowPass(session) {
   });
 }
 
+/// durable-worker 第三阶段验收段：注入一个死在半路的 workflow 运行
+/// （running 节点租约已过期）和一个死前收到取消请求的运行；第一次
+/// state 探针的内联回收必须认领前者并重驱动到 success，后者按
+/// cancelled 收尾且绝不复活。
+async function workflowResumePass() {
+  const authenticated = { Authorization: `Bearer ${await login()}` };
+  const resumedRunId = Number(process.env.E2E_WORKFLOW_RESUME_RUN_ID);
+  const cancelledRunId = Number(process.env.E2E_WORKFLOW_CANCELLED_RUN_ID);
+  assert.ok(Number.isSafeInteger(resumedRunId));
+  assert.ok(Number.isSafeInteger(cancelledRunId));
+
+  // 第一笔 state 探针触发内联 recover_stale_node_runs：节点置 failed、
+  // 运行被认领（resume_count+1）并由编排器从失败节点重试。
+  let state = '';
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const probe = await request('/toonflow/production/workflowRuns/state', {
+      method: 'POST',
+      headers: authenticated,
+      body: JSON.stringify({ id: resumedRunId }),
+    });
+    state = probe.data.state;
+    if (state === 'success' || state === 'failed') break;
+  }
+  assert.equal(state, 'success', 'crashed workflow run must resume to success');
+
+  const cancelled = await request('/toonflow/production/workflowRuns/state', {
+    method: 'POST',
+    headers: authenticated,
+    body: JSON.stringify({ id: cancelledRunId }),
+  });
+  assert.equal(cancelled.data.state, 'cancelled');
+}
+
 let keptProjectId;
-if (reattachProjectId && reattachRunId) {
-  // Second and third passes: the caller injected a running agent run (from a
-  // disconnected session) and a running workflow run for this project; each
-  // pass deletes the project when it is done with it.
+if (process.env.E2E_WORKFLOW_RESUME_RUN_ID) {
+  // Crash-resume pass: standalone login + HTTP probes against the injected
+  // fixtures (the caller cleans the fixtures up afterwards).
+  await workflowResumePass();
+} else if (reattachProjectId && reattachRunId) {
+  // Second pass: the caller injected a running agent run (from a disconnected
+  // session) and a running workflow run for this project.
   const session = await reattachPass();
   if (process.env.E2E_WORKFLOW_RUN_ID) await workflowPass(session);
 } else {

@@ -172,6 +172,7 @@ Gateway 与 Toon Worker 默认在各自监听端口暴露 `GET /metrics`，使�
 | `TOON_WORKER_HOST` | `0.0.0.0` | Worker 健康检查服务监听地址 |
 | `TOON_WORKER_PORT` | `8081` | Worker 健康检查服务监听端口 |
 | `TOON_WORKER_CONCURRENCY` | `4` | 单个 worker 实例并发执行上限；横向副本数另由 systemd/Compose/Kubernetes 控制 |
+| `TOON_AGENT_RUN_MAX_CONCURRENT` | `2` | 单个 worker 实例的 Agent 运行（`toon.agent_run`，LLM/IO 密集）并发上限，独立于 FFmpeg/CPU 闸；横向副本数另计 |
 | `TOON_WORKER_LEASE_SECONDS` | `300` | 数据库任务租约时长 |
 | `TOON_WORKER_HEARTBEAT_SECONDS` | `30` | 执行中任务续租与 JetStream progress ACK 周期，必须小于租约时长 |
 | `TOON_WORKER_DISPATCH_INTERVAL_MS` | `500` | PostgreSQL outbox 扫描和 JetStream 发布周期 |
@@ -201,7 +202,7 @@ Gateway 与 Toon Worker 默认在各自监听端口暴露 `GET /metrics`，使�
 | `NATS_JOB_MAX_DELIVER` | `20` | 单条消息最大 JetStream 投递次数；数据库 `max_attempts` 仍是业务重试上限 |
 | `NATS_JOB_MAX_ACK_PENDING` | `32` | durable consumer 允许的最大未 ACK 消息数 |
 
-Worker 提供 `/livez` 和 `/readyz`。负载均衡器或编排器应使用 `/readyz`，它必须在 PostgreSQL、JetStream、对象存储和 FFmpeg 链路可用后才返回成功。网关与 worker 必须共享 PostgreSQL 和对象存储，所有 worker 必须共享 JetStream；视频吞吐量由 worker 副本数及 `TOON_WORKER_CONCURRENCY` 决定。当前 Agent/Workflow 仍有进程内运行协调，Gateway 暂时必须保持单副本，不能把 HTTP 无状态路由误当成整个 Gateway 已可横向扩容。
+Worker 提供 `/livez` 和 `/readyz`。负载均衡器或编排器应使用 `/readyz`，它必须在 PostgreSQL、JetStream、对象存储和 FFmpeg 链路可用后才返回成功。网关与 worker 必须共享 PostgreSQL 和对象存储，所有 worker 必须共享 JetStream；视频吞吐量由 worker 副本数及 `TOON_WORKER_CONCURRENCY` 决定，Agent 运行吞吐量由 worker 副本数及 `TOON_AGENT_RUN_MAX_CONCURRENT` 决定。Gateway 已无状态化可水平扩展；worker 必须配置 `JWT_SECRET`（与 Gateway 一致，Agent 作业执行需要签发令牌）。
 
 网关提供三个探针：`/health` 保留旧版固定 200 及 `checked_at` 响应字段，`/livez` 只确认进程存活，`/readyz` 检查 PostgreSQL 以及按上述开关要求的 Redis、对象存储、FFmpeg 和 FFprobe。依赖探针均有超时，生产负载均衡应使用 `/readyz`，旧监控或进程管理器可继续使用 `/health`，新部署建议使用 `/livez`。
 

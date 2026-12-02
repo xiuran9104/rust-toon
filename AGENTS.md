@@ -10,7 +10,7 @@ This file contains the repository invariants and safety rules for AI coding agen
 - Bootstrap reference: `sql/bootstrap/current.sql` is a reference-only `pg_dump` snapshot and is never loaded by the application. The migration chain is sufficient to initialize a new server without `current.sql`.
 - Local infrastructure: PostgreSQL, Redis, NATS, RustFS, and r-nacos via `script/docker/docker-compose.yml`.
 
-The durable worker is horizontally scalable. Keep the current Gateway at one production replica: Toon Agent/Workflow live-run registries are still process-local even though video export and cleanup jobs are distributed. Do not advertise or configure Gateway horizontal scaling until those realtime runtimes are migrated to durable workers.
+The durable worker is horizontally scalable and now owns Agent execution: Agent model-call loops run as `toon.agent_run` durable jobs (NATS JetStream dispatch + PostgreSQL lease state), and Workflow runs are claimed for resume via per-run leases (`resume_count` cap). The Gateway is a stateless ingress and may scale horizontally; WebSocket session affinity is a UX optimization only, never a correctness requirement.
 
 Do not mount `sql/postgresql` into PostgreSQL init scripts. The gateway owns database initialization through SQLx, and PostgreSQL should start as an empty database.
 
@@ -91,8 +91,8 @@ Use `docs/deployment.md#4-新服务器生产部署` as the canonical production 
 
 Production invariants:
 
-- Run exactly one Gateway replica until Agent/Workflow live-run coordination is durable.
-- Scale media capacity through Toon Worker replicas.
+- Scale media capacity through Toon Worker replicas; Agent execution also runs on Workers (`toon.agent_run` jobs, `TOON_AGENT_RUN_MAX_CONCURRENT` gates LLM concurrency). Workers need `JWT_SECRET` in addition to the Gateway.
+- Gateway replicas may scale horizontally: runs are lease-owned in PostgreSQL and workers drive them. Do not run the `gateway-repair` style startup fixes against a shared database from outside the Gateway lifecycle.
 - Start Workers only after Gateway readiness confirms migrations have completed.
 - Keep PostgreSQL, Redis, NATS, RustFS, and r-nacos credentials outside Git.
 - Worker nodes need FFmpeg and FFprobe; Gateway nodes do not execute video merges.

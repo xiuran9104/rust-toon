@@ -63,7 +63,7 @@
 - 转场设置接口 `update_transition_settings` 接受过渡时长与裁切点；workbench `generate_data` 向工作台暴露这些字段。
 - 视频生成在提交供应商后立即把 `{model, taskId, submittedAt}` 写入 `generation_context.provider`（与「生成中」状态同事务校验）。Gateway 重启不再把这类视频标失败，而是恢复对原供应商任务的轮询，避免重复提交付费生成。轮询超时沿用 `AI_VIDEO_POLL_TIMEOUT_SECONDS`，超过此时长的供应商任务在重启后仍会失败。
 - 工作流运行可重启续跑：`repair_gateway_interrupted_state` 只失败无法续跑的节点（LLM 类与分镜图片节点，行为与之前一致）；`resume_interrupted_workflow_runs` 为幸存的 running 运行重新挂接 video.generate 节点等待器并重启编排器，编排器从已持久化的节点 output 重建上游输出。Agent 节点仍标记失败，需用既有节点重试入口手动恢复。
-- Gateway 仍需保持单副本：续跑只覆盖进程重启恢复，运行期注册表仍是进程内状态，多副本会重复驱动同一运行。
+- durable 第三阶段（2026-12-02）已解除该限制：Agent 执行体迁入 worker（`toon.agent_run`），Workflow 运行按租约 CAS 认领续跑（`resume_count` 上限），多副本不会重复驱动同一运行。
 
 后续重点：共享完整资产引用清单、模型能力驱动的参数编译、人物/动作/口型视觉质检、人工审核记录、有限付费重生成、连续预览。以下原始问题清单是计划制定时的记录，当前实现以本节和代码为准。
 

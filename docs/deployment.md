@@ -196,7 +196,7 @@ sudo systemctl enable --now rust-toon-worker
 curl -fsS http://127.0.0.1:8081/readyz
 ```
 
-网关与 worker 可以部署到不同服务器。应用集群必须共享 PostgreSQL 和对象存储，所有 worker 还必须连接同一 JetStream；每个 worker 都使用独立实例 ID 和数据库租约，无需指定静态分片。当前 Agent/Workflow 运行协调仍含进程内状态，因此生产集群暂时只运行 **1 个 Gateway**；最终成片 worker 可以运行任意多个副本。待 Agent/Workflow 也迁到持久任务协议后，才能解除 Gateway 单副本限制。
+网关与 worker 可以部署到不同服务器。应用集群必须共享 PostgreSQL 和对象存储，所有 worker 还必须连接同一 JetStream；每个 worker 都使用独立实例 ID 和数据库租约，无需指定静态分片。durable 第三阶段之后 Agent 执行体在 worker（`toon.agent_run` 作业）、Workflow 运行按租约认领续跑，Gateway 是无状态入口，**可水平扩展**；WebSocket 会话亲和只是体验优化（断连即走事件回放），不是正确性前提。
 
 单机 systemd 部署可用统一探针脚本检查网关、worker 和 JetStream；端点不在本机时通过同名环境变量覆盖：
 
@@ -261,7 +261,7 @@ r-nacos 新数据卷只会创建 `NACOS_USERNAME` / `NACOS_PASSWORD` 指定的�
 
 `deploy/k8s` 提供生产基础清单，使用 Kustomize 管理以下资源：
 
-- 固定单副本且使用 `Recreate` 更新策略的 Gateway Deployment/Service。Agent/Workflow 实时运行表仍有进程内状态，因此不能为 Gateway 配置 HPA，也不能把副本数改为 2；`Recreate` 会带来短暂升级窗口，并避免正常 Deployment 更新期间两个 revision 重叠。它不是分布式 leader lease，节点网络分区等极端场景仍需运维隔离故障节点。Gateway PDB 以 `minAvailable: 1` 阻止未协调的自愿驱逐，但不能消除节点故障或版本升级的单副本停机窗口；执行 node drain 前必须先安排维护窗口并临时调整/移除 PDB。
+- Gateway Deployment/Service 现在可水平扩展（运行租约在 PostgreSQL，执行体在 worker），可按需配置 HPA 与多副本；无状态化后 `Recreate` 不再是正确性要求。注意每个 Gateway 实例启动时会执行租约化的启动续跑与任务兜底修复（已多副本安全），不要在 Gateway 生命周期之外对共享库手工执行同语义修复。Gateway PDB 仍建议保留，防未协调驱逐。
 - 默认 2 副本的 Worker Deployment/Service、CPU HPA（2–8 副本）与 PDB。Worker 通过 PostgreSQL lease/fencing 和共享 JetStream durable consumer 横向扩容。
 - 固定版本 `v0.8.6` 的三节点 r-nacos StatefulSet、每节点独立 10 GiB PVC、headless Raft 发现 Service、客户端/控制台 Service 与 `minAvailable: 2` PDB。OpenAPI 鉴权默认开启，控制台不对业务入口开放。
 - `/livez`、`/readyz` 与启动探针、SIGTERM 宽限、non-root、只读根文件系统、默认 seccomp、移除 Linux capabilities、资源 request/limit 和临时盘上限。
@@ -419,7 +419,7 @@ location /api/ {
 
 基础 Kustomize 固定使用 `rust-toon` / `rust-toon-logging` namespace；staging 与 production 的 `KUBECONFIG_B64` 应指向相互隔离的集群。若必须共用集群，应先增加带 `namePrefix`、独立 namespace 和独立 ClusterRole 名称的环境 overlay，不能让两个 Environment 互相覆盖。
 
-Gateway 仍是单副本 `Recreate`，所以自动发布包含一个明确的短暂停机窗口；流水线不会擅自把它扩成双副本。Worker、日志 Agent 与数据面任务已支持多副本/故障接管。要实现 Gateway 无停机高可用，必须先把 Agent/Workflow 活跃运行和取消控制迁到 durable Worker/共享协调层，再改滚动策略与副本数。
+Gateway 已无状态化（Agent 执行在 worker、Workflow 运行租约化认领），自动发布不再依赖单副本停机窗口；如仍配置 `Recreate` 只是保守选择。Worker、日志 Agent 与数据面任务均已支持多副本/故障接管。要改滚动策略与副本数，直接在环境 overlay 调整即可；worker 侧注意补充 `JWT_SECRET`（Agent 作业签发令牌需要）。
 
 ## 7. 常见问题
 

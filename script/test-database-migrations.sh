@@ -34,6 +34,7 @@ cargo test -p rust-toon-toon-server \
   -- --ignored --nocapture
 cargo test -p rust-toon-system-server login_lockout_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-system-server identity_uuid_database_tests -- --ignored --nocapture
+cargo test -p rust-toon-toon-server agent_job_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server gateway_repair_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server task_pagination_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server agent_memory_database_tests -- --ignored --nocapture

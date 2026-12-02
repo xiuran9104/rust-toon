@@ -419,5 +419,99 @@ if [[ "$recovery_task_state" != "success" ]]; then
   exit 1
 fi
 
-echo "JetStream takeover, bounded drain, and lost-message rebuild passed"
+# durable-worker 第三阶段：Agent 模型调用循环迁入 worker。网关已被杀，
+# 直接以 SQL 入队 toon.agent_run 作业——worker 认领后执行运行循环并把
+# 运行/隐藏任务行收尾（测试库无 AI 模型配置：运行以 failed 终态结束，
+# 作业本身成功——「驱动到任意终态即作业成功」语义）。
+agent_run_id="$(db_scalar "
+  INSERT INTO toonflow.projects(id,name,create_time,update_time)
+  VALUES(97000000000200,'distributed e2e agent run',0,0) RETURNING id
+")"
+db_scalar "
+  INSERT INTO toonflow.agent_runs(id,agent_type,isolation_key,project_id,input,state,think,think_level,start_time,lease_until,heartbeat_at)
+  VALUES(97000000000201,'scriptAgent','scriptAgent:97000000000200:project',97000000000200,'e2e','running',false,0,0,now()+interval '5 minutes',0)
+" >/dev/null
+cat > "$work_dir/agent_fixture.sql" <<'AGENT_SQL'
+INSERT INTO toonflow.tasks(
+  task_class,related_objects,model,description,state,start_time,input,
+  progress_current,progress_total
+) VALUES(
+  'text','','','Agent 运行 97000000000201','running',
+  (extract(epoch FROM clock_timestamp()) * 1000)::bigint,'{"runId":97000000000201}'::jsonb,0,1
+) RETURNING id;
+INSERT INTO toonflow.distributed_jobs(task_id,kind,payload,max_attempts)
+  VALUES(
+    (SELECT id FROM toonflow.tasks WHERE task_class='text' AND description='Agent 运行 97000000000201'),
+    'toon.agent_run',
+    '{"runId":97000000000201}'::jsonb,3
+  ) RETURNING id;
+AGENT_SQL
+agent_ids="$(docker exec -i "$postgres_container" psql -X -v ON_ERROR_STOP=1 -U rust_toon -d rust_toon_test -Atq <"$work_dir/agent_fixture.sql")"
+agent_task_id="${agent_ids%%$'\n'*}"
+agent_job_id="${agent_ids##*$'\n'}"
+
+agent_terminal=""
+for _ in $(seq 1 200); do
+  agent_terminal="$(db_scalar "
+    SELECT concat_ws('|',j.state,coalesce(r.state,''),coalesce(t.state,''))
+    FROM toonflow.distributed_jobs j
+    JOIN toonflow.agent_runs r ON r.id=(j.payload->>'runId')::bigint
+    JOIN toonflow.tasks t ON t.id=j.task_id
+    WHERE j.id=${agent_job_id}
+  ")"
+  [[ "$agent_terminal" == succeeded* ]] && break
+  sleep 0.25
+done
+if [[ "$agent_terminal" != "succeeded|failed|failed" ]]; then
+  echo "agent run was not driven to a terminal state by the worker: $agent_terminal" >&2
+  exit 1
+fi
+
+# 排队期间已被取消的运行：worker 直接按 canceled 收尾（不调用模型）。
+db_scalar "
+  INSERT INTO toonflow.agent_runs(id,agent_type,isolation_key,project_id,input,state,think,think_level,start_time,cancel_requested,lease_until,heartbeat_at)
+  VALUES(97000000000202,'scriptAgent','scriptAgent:97000000000200:project',97000000000200,'e2e','running',false,0,0,true,now()+interval '5 minutes',0)
+" >/dev/null
+cat > "$work_dir/agent_cancel_fixture.sql" <<'AGENT_SQL'
+INSERT INTO toonflow.tasks(
+  task_class,related_objects,model,description,state,start_time,input,
+  progress_current,progress_total
+) VALUES(
+  'text','','','Agent 运行 97000000000202','running',
+  (extract(epoch FROM clock_timestamp()) * 1000)::bigint,'{"runId":97000000000202}'::jsonb,0,1
+) RETURNING id;
+INSERT INTO toonflow.distributed_jobs(task_id,kind,payload,max_attempts)
+  VALUES(
+    (SELECT id FROM toonflow.tasks WHERE task_class='text' AND description='Agent 运行 97000000000202'),
+    'toon.agent_run',
+    '{"runId":97000000000202}'::jsonb,3
+  ) RETURNING id;
+AGENT_SQL
+cancelled_ids="$(docker exec -i "$postgres_container" psql -X -v ON_ERROR_STOP=1 -U rust_toon -d rust_toon_test -Atq <"$work_dir/agent_cancel_fixture.sql")"
+cancelled_task_id="${cancelled_ids%%$'\n'*}"
+cancelled_job_id="${cancelled_ids##*$'\n'}"
+cancelled_terminal=""
+for _ in $(seq 1 200); do
+  cancelled_terminal="$(db_scalar "
+    SELECT concat_ws('|',j.state,coalesce(r.state,''))
+    FROM toonflow.distributed_jobs j
+    JOIN toonflow.agent_runs r ON r.id=(j.payload->>'runId')::bigint
+    WHERE j.id=${cancelled_job_id}
+  ")"
+  [[ "$cancelled_terminal" == "succeeded|canceled" ]] && break
+  sleep 0.25
+done
+if [[ "$cancelled_terminal" != "succeeded|canceled" ]]; then
+  echo "cancelled queued run was not finalized as canceled: $cancelled_terminal" >&2
+  exit 1
+fi
+
+db_scalar "
+  DELETE FROM toonflow.distributed_jobs WHERE id IN (${agent_job_id},${cancelled_job_id});
+  DELETE FROM toonflow.tasks WHERE id IN (${agent_task_id},${cancelled_task_id});
+  DELETE FROM toonflow.agent_runs WHERE id IN (97000000000201,97000000000202);
+  DELETE FROM toonflow.projects WHERE id=97000000000200
+" >/dev/null
+
+echo "JetStream takeover, bounded drain, lost-message rebuild, and worker-driven agent runs passed"
 completed=true
