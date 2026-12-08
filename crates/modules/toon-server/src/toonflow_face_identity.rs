@@ -103,10 +103,10 @@ fn face_excerpt(prompt: &str) -> String {
         .collect()
 }
 
-fn planning_system() -> String {
+fn planning_system(rules: &crate::toonflow_asset_prompt::ImageRules) -> String {
     format!(
         "你是影视角色造型设计师，为当前基础角色建立可重复使用的独立面部设定。{}\n用户原始角色描述优先；旧润色文本中的通用美颜模板不属于不可修改的身份设定。保留明确指定的年龄、性别、人物背景、物种和外貌，不因职业或姓名套用固定脸。非人类角色使用对应物种的面部结构，不得强制人脸。\n阅读同项目其他角色的面部设定，只为当前角色设计脸，不复述或混合其他人的脸。除明确设定为双胞胎或相同面貌的角色外，与最相近的角色至少在三项稳定骨骼或五官比例上区分（脸宽长比、颧骨/下颌、眉眼形态与间距、鼻型、唇形或下巴），不能只改发色、胡须、服装、年龄或表情。未明确的部分作为本项目的创作造型补全，不宣称是历史人物真实相貌，不随意添加伤疤或残疾。\n只返回一个 JSON 对象，所有字段必须为具体中文描述字符串：face_shape（脸型额头颧骨下颌），brows（眉形粗细与走势），eyes（眼型眼距眼窝），nose（鼻梁鼻头鼻翼比例），mouth（唇形与下巴），skin（符合角色年龄和设定的肤质），distinctive_features（不依赖服装须发的辨识点）。不得返回表格、代码或解释。",
-        crate::toonflow_asset_prompt::CHARACTER_IDENTITY_RULE
+        rules.identity
     )
 }
 
@@ -143,8 +143,14 @@ pub(crate) async fn prepare_base_identity(
         serde_json::json!({"name":name,"face":face_excerpt(if prompt.is_empty() { &description } else { &prompt })})
     }).collect::<Vec<_>>();
     let user = serde_json::json!({"currentCharacter":{"name":name,"originalDescription":description,"existingVisualDescription":requested},"otherCharacters":peers}).to_string();
-    let raw =
-        crate::ai_client::project_text(pool, "universalAi", project_id, &planning_system(), &user)
+    let image_rules = crate::toonflow_asset_prompt::ImageRules::load(pool).await;
+    let raw = crate::ai_client::project_text(
+        pool,
+        "universalAi",
+        project_id,
+        &planning_system(&image_rules),
+        &user,
+    )
             .await?;
     let identity = parse_plan(&raw)?;
     if peer_faces.iter().any(|face| face.trim() == identity.trim())
@@ -181,7 +187,7 @@ mod tests {
         let instruction = identity_instruction(&prompt);
         assert!(instruction.contains("宽方脸，平直眉，宽下巴"));
         assert!(!instruction.contains("紫色长袍"));
-        assert!(planning_system().contains("至少在三项稳定骨骼或五官比例上区分"));
-        assert!(planning_system().contains("双胞胎"));
+        assert!(planning_system(&Default::default()).contains("至少在三项稳定骨骼或五官比例上区分"));
+        assert!(planning_system(&Default::default()).contains("双胞胎"));
     }
 }

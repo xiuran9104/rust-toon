@@ -1943,7 +1943,7 @@ export function useProjectDetail(fixedProjectId?: number) {
         scriptId: selectedScriptId.value,
         toolName: 'run_sub_agent_image_edit',
         arguments: {
-          prompt: `请读取当前剧本、资产和分镜上下文，为一次${node.data.targetType || 'storyboard'}图片编辑生成可直接执行的中文编辑指令。只输出编辑指令，明确需要改变的内容以及必须保持不变的人物身份、构图和视觉元素，不要执行生图。`,
+          prompt: `为 targetType=${node.data.targetType || 'storyboard'} 的图片编辑节点生成编辑指令。`,
         },
       });
       node.data.prompt = result.result?.content || result.result || '';

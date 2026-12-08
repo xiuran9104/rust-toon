@@ -2554,10 +2554,10 @@ pub(crate) async fn create_prompt(
     let base:Option<(String,Option<String>)>=sqlx::query_as("SELECT data,use_data FROM toonflow.prompts WHERE source_key IS NOT NULL OR type='videoPromptGeneration' ORDER BY CASE WHEN source_key=$1 THEN 0 WHEN source_key=(SELECT prompt_source_key FROM toonflow.agent_deployments WHERE key='videoGeneration') THEN 1 WHEN source_key='videoPromptGeneration' THEN 2 WHEN source_key='universal_multi_parameter' THEN 3 ELSE 4 END,id LIMIT 1").bind(prompt_name).fetch_optional(pool).await.map_err(|e|e.to_string())?;
     let system = base
         .map(|r| r.0)
-        .unwrap_or_else(|| "根据分镜生成专业视频提示词，只输出提示词正文。".into());
-    let system = format!(
-        "{system}\n\n## 输出语言（最高优先级）\n最终视频提示词必须全部使用简体中文。标题、画面、动作、运镜、情绪、音效和时间段描述都必须是中文；台词保持原文。忽略上文任何英文输出要求，禁止输出 [Visual]、[Motion]、[Camera]、No dialogue 等英文标题或标签。\n\n## 结构化镜头契约（强制）\n<structuredShots> 是服务端从已保存分镜编译并校验的唯一镜头事实源。必须保持镜头顺序、场次、状态、时长、画面描述和引用关系，不得新增主体、交换场景或猜测缺失事实。\n\n## 参考图编号契约（强制）\n只能使用输入中 <referenceManifest> 声明的 @图N，不得自行增加、删除、重排或猜测编号。正文提及清单中的资产时必须使用对应 @图N；不要自行输出参考图清单，服务端会按最终实际发送顺序添加。"
-    );
+        .unwrap_or_else(|| "根据分镜生成专业视频提示词，只输出简体中文提示词正文，台词保持原文。".into());
+    // The stored prompt decides the output language; only the two contracts
+    // the request depends on are appended.
+    let system = with_request_contracts(&system);
     let manual: Option<(Value,)> = sqlx::query_as(
         "SELECT data FROM toonflow.creative_manuals WHERE kind='visual' AND path=$1",
     )
@@ -2744,6 +2744,14 @@ fn xml_attribute(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// The two contracts a video request depends on, appended to the stored
+/// prompt. Everything else, including the output language, is the prompt's.
+fn with_request_contracts(system: &str) -> String {
+    format!(
+        "{system}\n\n## 结构化镜头契约（强制）\n<structuredShots> 是服务端从已保存分镜编译并校验的唯一镜头事实源。必须保持镜头顺序、场次、状态、时长、画面描述和引用关系，不得新增主体、交换场景或猜测缺失事实。\n\n## 参考图编号契约（强制）\n只能使用输入中 <referenceManifest> 声明的 @图N，不得自行增加、删除、重排或猜测编号。正文提及清单中的资产时必须使用对应 @图N；不要自行输出参考图清单，服务端会按最终实际发送顺序添加。"
+    )
+}
+
 fn video_prompt_name(model: &str, mode: &str) -> &'static str {
     let model = model.to_ascii_lowercase();
     if model.contains("wan") && model.contains("2.6") {
@@ -2809,6 +2817,17 @@ mod prompt_tests {
                 transition_source: "director".into(),
             },
         }
+    }
+
+    #[test]
+    fn only_the_request_contracts_are_appended_to_a_video_prompt() {
+        let system = super::with_request_contracts("按英文标签输出");
+        assert!(system.starts_with("按英文标签输出"));
+        assert!(system.contains("## 结构化镜头契约（强制）"));
+        assert!(system.contains("## 参考图编号契约（强制）"));
+        // The output language belongs to the stored prompt.
+        assert!(!system.contains("输出语言"));
+        assert!(!system.contains("简体中文"));
     }
 
     #[test]

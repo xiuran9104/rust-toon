@@ -181,7 +181,60 @@ async fn alignment_stage_skills_and_image_prompt_reach_model_boundary() {
             result["sha256"],
             crate::toonflow_prompt_trace::sha256(&actual)
         );
+        // Style manuals predate this pipeline's lighting, music and table
+        // rules; the adaptation rule travels beside the untouched document.
+        assert_eq!(
+            result["pipelineNote"],
+            json!(toonflow_agent_runtime::manual_pipeline_note(&path))
+        );
+        assert_eq!(
+            result["pipelineNote"],
+            json!(toonflow_agent_runtime::MANUAL_PIPELINE_NOTE)
+        );
     }
+    // The prompt a dispatch assembles for a sub-agent states each gate once:
+    // the migrated skill carries it, so the built-in text stays out. The panel
+    // write mode is the server's decision and is stated for the panel only.
+    for (agent, mode, headings) in [
+        (
+            "storyboardTableAgent",
+            None,
+            &["## Toonflow 分镜规划强制执行顺序", "## 人物资产硬性规则"][..],
+        ),
+        ("directorPlanAgent", None, &["## 输出格式强制要求"][..]),
+        (
+            "storyboardPanelAgent",
+            Some(toonflow_agent_tools::PanelMode::Nanobanana),
+            &["## 人物资产硬性规则", "## 写入路由的各模式执行要求"][..],
+        ),
+        ("storyboardGenAgent", None, &["## 分镜图生成强制流程"][..]),
+    ] {
+        let key = format!("productionAgent:{agent}");
+        let skill = toonflow_agent_runtime::load_agent_skill(&pool, &key)
+            .await
+            .unwrap();
+        let system = toonflow_agent_tools::sub_agent_system(&skill, &key, "分镜面板", mode);
+        for heading in [
+            "## Toonflow 分镜规划强制执行顺序",
+            "## 输出格式强制要求",
+            "## 人物资产硬性规则",
+            "## 写入路由的各模式执行要求",
+            "## 分镜图生成强制流程",
+        ] {
+            assert_eq!(
+                system.matches(heading).count(),
+                usize::from(headings.contains(&heading)),
+                "{agent}: {heading}"
+            );
+        }
+        let routed = system.matches("本次写入路由（服务端已确定）").count();
+        assert_eq!(routed, usize::from(mode.is_some()), "{agent}: routing decision");
+        if mode.is_some() {
+            assert!(system.contains("Nanobanana 模式B"));
+            assert!(system.ends_with("禁止自行切换模式。"));
+        }
+    }
+
     // API input cannot forge a stage, and the former main-Skill prefix bypass
     // cannot be used to load another stage's main document.
     let forged: toonflow_agent_tools::ToolRequest = serde_json::from_value(json!({

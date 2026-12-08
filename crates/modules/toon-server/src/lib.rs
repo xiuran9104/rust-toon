@@ -726,6 +726,154 @@ mod storyboard_database_tests {
     }
 }
 
+/// The migration writes each rule into the row that edits it, so a migrated
+/// database never has the built-in text appended a second time.
+#[cfg(test)]
+mod editable_rules_database_tests {
+    use std::time::Duration;
+
+    use rust_toon_framework_database::{DatabaseConfig, connect, migrate};
+
+    use super::{
+        toonflow_agent_runtime, toonflow_agent_tools, toonflow_agents, toonflow_asset_prompt,
+        toonflow_prompt_store, toonflow_resources, toonflow_script_quality,
+    };
+
+    #[tokio::test]
+    #[ignore = "run with script/test-database-migrations.sh"]
+    async fn migrated_rules_live_in_the_editable_rows() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
+        let config = DatabaseConfig::new(url, 1, 5, Duration::from_secs(10)).unwrap();
+        let pool = connect(&config).await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        // Every gate a production sub-agent requires is carried by its skill.
+        for (agent_key, path) in [
+            (
+                "productionAgent:storyboardTableAgent",
+                "production_execution_storyboard_table.md",
+            ),
+            (
+                "productionAgent:directorPlanAgent",
+                "production_execution_director_plan.md",
+            ),
+            (
+                "productionAgent:storyboardPanelAgent",
+                "production_execution_storyboard_panel.md",
+            ),
+            (
+                "productionAgent:storyboardGenAgent",
+                "production_execution_storyboard_gen.md",
+            ),
+        ] {
+            let skill = toonflow_agent_runtime::load_skill(&pool, path)
+                .await
+                .unwrap();
+            assert_eq!(
+                toonflow_agent_runtime::missing_rules(
+                    &skill,
+                    toonflow_agent_tools::required_gates(agent_key)
+                ),
+                "",
+                "{path} still lacks a gate"
+            );
+        }
+        for (agent_type, path) in [
+            ("scriptAgent", "script_agent_decision.md"),
+            ("productionAgent", "production_agent_decision.md"),
+        ] {
+            let skill = toonflow_agent_runtime::load_skill(&pool, path)
+                .await
+                .unwrap();
+            let rule = toonflow_agents::decision_rule(agent_type);
+            assert_eq!(
+                toonflow_agent_runtime::missing_rules(&skill, std::slice::from_ref(&rule)),
+                "",
+                "{path} still lacks its pipeline rules"
+            );
+        }
+
+        // Each row carries the built-in text, so the page is what edits it.
+        for (key, text) in [
+            (
+                "productionExecutorRules",
+                toonflow_agents::PRODUCTION_EXECUTOR_RULES,
+            ),
+            (
+                "productionWorldPriority",
+                toonflow_agents::PRODUCTION_WORLD_PRIORITY,
+            ),
+            ("scriptSourcePolicy", toonflow_script_quality::POLICY),
+            ("agentMemoryContext", toonflow_agents::MEMORY_CONTEXT),
+            ("agentMemorySummary", toonflow_agents::MEMORY_SUMMARY),
+            (
+                "agentMemoryRetrievalJudge",
+                toonflow_agent_runtime::RETRIEVAL_JUDGE,
+            ),
+            (
+                "assetCharacterIdentityRule",
+                toonflow_asset_prompt::CHARACTER_IDENTITY_RULE,
+            ),
+            (
+                "assetTimeTravelWorldRule",
+                toonflow_asset_prompt::TIME_TRAVEL_WORLD_RULE,
+            ),
+        ] {
+            // An absent row would come back as the placeholder.
+            assert_eq!(
+                toonflow_prompt_store::load(&pool, key, "missing").await,
+                text,
+                "{key}"
+            );
+        }
+        for (key, text) in toonflow_asset_prompt::ImageRules::ROWS {
+            assert_eq!(
+                toonflow_prompt_store::load(&pool, key, "missing").await,
+                text,
+                "{key}"
+            );
+        }
+        assert_eq!(
+            toonflow_prompt_store::load(&pool, "assetStyleExtraction", "missing").await,
+            toonflow_resources::STYLE_EXTRACTION
+        );
+
+        // The set loader reads the rows: an edited row shows up, the others
+        // keep their text.
+        let original: (String,) = sqlx::query_as(
+            "SELECT data FROM toonflow.prompts WHERE source_key='imageEditPreservationStoryboard'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the storyboard edit rule");
+        sqlx::query(
+            "UPDATE toonflow.prompts SET data='保持字幕位置'
+             WHERE source_key='imageEditPreservationStoryboard'",
+        )
+        .execute(&pool)
+        .await
+        .expect("edit the storyboard edit rule");
+        let rules = toonflow_asset_prompt::ImageRules::load(&pool).await;
+        sqlx::query(
+            "UPDATE toonflow.prompts SET data=$1
+             WHERE source_key='imageEditPreservationStoryboard'",
+        )
+        .bind(&original.0)
+        .execute(&pool)
+        .await
+        .expect("restore the storyboard edit rule");
+        assert_eq!(rules.edit_preservation.storyboard, "保持字幕位置");
+        assert_eq!(
+            rules.edit_preservation.role,
+            crate::toonflow_image_edit_prompt::PRESERVE_ROLE
+        );
+        assert_eq!(
+            rules.storyboard_reference,
+            toonflow_asset_prompt::STORYBOARD_REFERENCE_RULE
+        );
+    }
+}
+
 #[cfg(test)]
 mod agent_memory_database_tests {
     use std::time::Duration;
@@ -836,6 +984,63 @@ mod agent_memory_database_tests {
             scripts,
             vec![("episode one".into(), second_version.clone())]
         );
+
+        // Without a list, save_scripts persists the episodes the script
+        // sub-agent checkpointed, then clears the checkpoint.
+        sqlx::query("INSERT INTO toonflow.agent_work_data(project_id,episodes_id,key,data,create_time,update_time) VALUES($1,NULL,'scriptAgent',$2,0,0) ON CONFLICT(project_id,key) WHERE episodes_id IS NULL DO UPDATE SET data=excluded.data")
+            .bind(project_id)
+            .bind(json!({"storySkeleton": "骨架", "scriptEpisodes": {"episode two": &second_version, "第1集": &first_version}}))
+            .execute(&pool)
+            .await
+            .unwrap();
+        async fn save_from_checkpoint(
+            state: &ToonState,
+            isolation: &str,
+            project_id: i64,
+        ) -> Result<serde_json::Value, rust_toon_framework_web::AppError> {
+            let request = toonflow_agent_tools::ToolRequest {
+                agent_type: "scriptAgent".into(),
+                agent_key: Some("scriptAgent:decisionAgent".into()),
+                isolation_key: isolation.into(),
+                project_id,
+                script_id: None,
+                tool_name: "save_scripts".into(),
+                arguments: json!({}),
+                emitter: None,
+                lease: None,
+            };
+            toonflow_agent_tools::execute_inner(state, &request).await
+        }
+        save_from_checkpoint(&state, isolation, project_id)
+            .await
+            .unwrap();
+        let mut persisted: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name,content FROM toonflow.scripts WHERE project_id=$1 AND name IN ('第1集','episode two')",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        persisted.sort();
+        assert_eq!(
+            persisted,
+            vec![
+                ("episode two".into(), second_version.clone()),
+                ("第1集".into(), first_version.clone())
+            ]
+        );
+        let workspace: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT data FROM toonflow.agent_work_data WHERE project_id=$1 AND episodes_id IS NULL AND key='scriptAgent'",
+        )
+        .bind(project_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(workspace.unwrap().get("scriptEpisodes").is_none());
+        // An empty checkpoint is a usage error, not a silent success.
+        assert!(save_from_checkpoint(&state, isolation, project_id)
+            .await
+            .is_err());
 
         sqlx::query("INSERT INTO toonflow.agent_memories(id,agent_type,isolation_key,role,content,memory_type,related_message_ids,create_time) VALUES(9200021,'scriptAgent',$1,'system','summary two','summary',$2,9200021)")
             .bind(isolation).bind(json!([9_200_010_i64])).execute(&pool).await.unwrap();

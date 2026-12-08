@@ -1,13 +1,98 @@
 /// Shared production default, independent of a character's name or art style.
 /// Explicit character settings and established references take precedence.
+/// Built-in copy of the `assetCharacterIdentityRule` prompt row.
 pub(crate) const CHARACTER_IDENTITY_RULE: &str = "人物形象默认规则：未明确设定人物背景时，默认采用中国人物形象，适用于历史人物和普通虚构角色。这是创作默认值，不是根据姓名推断国籍或族裔。角色明确设定为外国人、混血或其他背景时，必须遵循对应设定，不得被默认值覆盖；明确的非人类角色保持其物种与造型，不强制改成人类。不得把外文名字、海外场景、服饰或欧美画风单独当作外国人设定。人物参考图或基础角色已确立身份时，沿用其面貌；换装、衍生造型和分镜不得用默认值重塑已有面孔，用户明确要求修改人物背景或面貌时按修改要求执行。保留个体脸型、五官比例、年龄、肤色和发型差异，不使用单一模板脸，不把中国人物等同于某一固定脸型或肤色。画风只影响绘画技法、材质和光影，不得改变人物身份。";
 
-const TIME_TRAVEL_WORLD_RULE: &str = "穿越剧场世界观约束：项目描述和当前场次决定时空；逐个保留人物、服装、建筑和道具各自明确的年代；同框的古今元素必须并存；人物跨时代换装时保持同一身份和面貌；画风只控制审美，不得把古代内容现代化或把现代内容古代化。";
+pub(crate) const TIME_TRAVEL_WORLD_RULE: &str = "穿越剧场世界观约束：项目描述和当前场次决定时空；逐个保留人物、服装、建筑和道具各自明确的年代；同框的古今元素必须并存；人物跨时代换装时保持同一身份和面貌；画风只控制审美，不得把古代内容现代化或把现代内容古代化。";
+
+/// Built-in copy of the `assetTimeTravelWorldRule` prompt row.
+
+/// Built-in copy of the `storyboardImageReferenceRule` prompt row: how a
+/// storyboard image may use its character references.
+pub(crate) const STORYBOARD_REFERENCE_RULE: &str = "人物参考图只用于锁定身份、面容、体型和服装；必须严格执行分镜文字中为每个 @图N 指定的姿态、承托物、位置和朝向，不得继承人物设定图中的站姿、四视图或展示构图。";
+
+/// The image rules, loaded once per request. Each is an editable row of the
+/// prompt table, named in `ROWS`; `Default` is the built-in text.
+#[derive(Clone)]
+pub(crate) struct ImageRules {
+    pub identity: String,
+    pub time_travel: String,
+    pub storyboard_reference: String,
+    /// What an image edit keeps, per target type.
+    pub edit_preservation: crate::toonflow_image_edit_prompt::EditPreservation,
+}
+
+impl Default for ImageRules {
+    fn default() -> Self {
+        Self {
+            identity: CHARACTER_IDENTITY_RULE.to_string(),
+            time_travel: TIME_TRAVEL_WORLD_RULE.to_string(),
+            storyboard_reference: STORYBOARD_REFERENCE_RULE.to_string(),
+            edit_preservation: Default::default(),
+        }
+    }
+}
+
+impl ImageRules {
+    /// Every row this set reads, with its built-in text.
+    pub(crate) const ROWS: [(&'static str, &'static str); 8] = [
+        ("assetCharacterIdentityRule", CHARACTER_IDENTITY_RULE),
+        ("assetTimeTravelWorldRule", TIME_TRAVEL_WORLD_RULE),
+        ("storyboardImageReferenceRule", STORYBOARD_REFERENCE_RULE),
+        (
+            "imageEditPreservationStoryboard",
+            crate::toonflow_image_edit_prompt::PRESERVE_STORYBOARD,
+        ),
+        ("imageEditPreservationRole", crate::toonflow_image_edit_prompt::PRESERVE_ROLE),
+        (
+            "imageEditPreservationCostume",
+            crate::toonflow_image_edit_prompt::PRESERVE_COSTUME,
+        ),
+        ("imageEditPreservationScene", crate::toonflow_image_edit_prompt::PRESERVE_SCENE),
+        ("imageEditPreservationTool", crate::toonflow_image_edit_prompt::PRESERVE_TOOL),
+    ];
+
+    /// One query for the whole set. A missing or empty row, like a failed
+    /// query, leaves the built-in text in place.
+    pub async fn load(pool: &sqlx::PgPool) -> Self {
+        let keys: Vec<String> = Self::ROWS.iter().map(|(key, _)| key.to_string()).collect();
+        let stored: Vec<(String, String)> = sqlx::query_as(
+            "SELECT source_key,data FROM toonflow.prompts
+             WHERE source_key=ANY($1) AND data<>'' ORDER BY id",
+        )
+        .bind(&keys)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let text = |index: usize| {
+            let (key, fallback) = Self::ROWS[index];
+            stored
+                .iter()
+                .rev()
+                .find(|(source_key, _)| source_key == key)
+                .map(|(_, data)| data.clone())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        Self {
+            identity: text(0),
+            time_travel: text(1),
+            storyboard_reference: text(2),
+            edit_preservation: crate::toonflow_image_edit_prompt::EditPreservation {
+                storyboard: text(3),
+                role: text(4),
+                costume: text(5),
+                scene: text(6),
+                tool: text(7),
+            },
+        }
+    }
+}
 
 pub(crate) fn project_world_context(
     project_template: &str,
     story_type: &str,
     intro: &str,
+    rules: &ImageRules,
 ) -> String {
     let mut parts = Vec::new();
     if project_template.trim() == "time_travel" {
@@ -20,7 +105,7 @@ pub(crate) fn project_world_context(
         parts.push(format!("项目描述：{}", intro.trim()));
     }
     if project_template.trim() == "time_travel" {
-        parts.push(TIME_TRAVEL_WORLD_RULE.to_string());
+        parts.push(rules.time_travel.clone());
     }
     parts.join("；")
 }
@@ -39,7 +124,9 @@ pub(crate) fn polish_system_prompt(
     project_context: &str,
     asset_type: &str,
     derivative: bool,
+    rules: &ImageRules,
 ) -> String {
+    let character_identity_rule = rules.identity.as_str();
     let type_manual = match asset_type {
         "role" if derivative => "仅润色当前服装/形态方案；保持基础人物身份、五官、发型、体型不变。",
         "role" => {
@@ -56,7 +143,7 @@ pub(crate) fn polish_system_prompt(
     };
     let identity_rule = if asset_type == "role" {
         format!(
-            "\n{CHARACTER_IDENTITY_RULE}\n将人物背景明确写入最终纯视觉描述：缺省时写明中国人物形象，有明确外国或混血等设定时保留对应背景。保留原始设定的时代、地域和个体外貌，不要只保留姓名或职业称谓。衍生造型继承基础人物身份，不凭缺少背景的服装描述重新指定人物背景。"
+            "\n{character_identity_rule}\n将人物背景明确写入最终纯视觉描述：缺省时写明中国人物形象，有明确外国或混血等设定时保留对应背景。保留原始设定的时代、地域和个体外貌，不要只保留姓名或职业称谓。衍生造型继承基础人物身份，不凭缺少背景的服装描述重新指定人物背景。"
         )
     } else {
         String::new()
@@ -100,6 +187,7 @@ pub(crate) fn image_prompt(
         derivative,
         has_reference,
         None,
+    &ImageRules::default(),
     )
 }
 
@@ -110,6 +198,7 @@ pub(crate) fn image_prompt_with_instruction(
     derivative: bool,
     has_reference: bool,
     managed_instruction: Option<&str>,
+    rules: &ImageRules,
 ) -> String {
     image_prompt_with_source_instruction(
         style,
@@ -120,6 +209,7 @@ pub(crate) fn image_prompt_with_instruction(
         derivative,
         has_reference,
         managed_instruction,
+        rules,
     )
 }
 
@@ -133,7 +223,9 @@ pub(crate) fn image_prompt_with_source_instruction(
     derivative: bool,
     has_reference: bool,
     managed_instruction: Option<&str>,
+    rules: &ImageRules,
 ) -> String {
+    let character_identity_rule = rules.identity.as_str();
     let source_description = source_description
         .map(|description| asset_visual_description(asset_type, description))
         .filter(|description| !description.trim().is_empty());
@@ -185,7 +277,7 @@ pub(crate) fn image_prompt_with_source_instruction(
         ""
     };
     let identity_instruction = if asset_type == "role" {
-        format!("\n{CHARACTER_IDENTITY_RULE}")
+        format!("\n{character_identity_rule}")
     } else {
         String::new()
     };
@@ -579,7 +671,8 @@ pub(crate) fn storyboard_prompt_with_instruction(
     )
 }
 
-pub(crate) fn storyboard_generation_prompt(stored_prompt: &str) -> String {
+pub(crate) fn storyboard_generation_prompt(stored_prompt: &str, rules: &ImageRules) -> String {
+    let character_identity_rule = rules.identity.as_str();
     const NON_VISUAL_MARKERS: [&str; 6] = ["台词：", "台词:", "对白：", "对白:", "音效：", "音效:"];
     let visual_prompt = stored_prompt
         .lines()
@@ -601,13 +694,31 @@ pub(crate) fn storyboard_generation_prompt(stored_prompt: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "{visual_prompt}\n{CHARACTER_IDENTITY_RULE}\n人物参考图只用于锁定身份、面容、体型和服装；必须严格执行分镜文字中为每个 @图N 指定的姿态、承托物、位置和朝向，不得继承人物设定图中的站姿、四视图或展示构图。\n所有已绑定的参考资产都必须在画面中清晰可见并与描述一一对应；不得遗漏任何出镜人物，不得把应出镜人物裁切成只露手、肩膀或局部身体。\n画面中禁止出现任何文字、字母、数字、对白、字幕、标题、Logo或水印；不得把台词画进图像。"
+        "{visual_prompt}\n{character_identity_rule}\n{}\n所有已绑定的参考资产都必须在画面中清晰可见并与描述一一对应；不得遗漏任何出镜人物，不得把应出镜人物裁切成只露手、肩膀或局部身体。\n画面中禁止出现任何文字、字母、数字、对白、字幕、标题、Logo或水印；不得把台词画进图像。",
+        rules.storyboard_reference
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_image_rules_are_the_built_in_text() {
+        let rules = ImageRules::default();
+        assert_eq!(rules.identity, CHARACTER_IDENTITY_RULE);
+        assert_eq!(rules.time_travel, TIME_TRAVEL_WORLD_RULE);
+        assert_eq!(rules.storyboard_reference, STORYBOARD_REFERENCE_RULE);
+        let context = project_world_context("time_travel", "都市", "简介", &rules);
+        assert!(context.contains(&rules.time_travel));
+        // The storyboard image prompt follows the stored reference rule.
+        let mut edited = ImageRules::default();
+        edited.storyboard_reference = "只沿用参考图的脸".into();
+        let prompt = storyboard_generation_prompt("@图1 站在门口；台词：你好", &edited);
+        assert!(prompt.contains("只沿用参考图的脸"));
+        assert!(!prompt.contains(STORYBOARD_REFERENCE_RULE));
+        assert!(prompt.contains("禁止出现任何文字"));
+    }
 
     #[test]
     fn generic_live_action_base_does_not_force_a_world_era() {
@@ -628,6 +739,7 @@ mod tests {
             "time_travel",
             "悬疑穿越",
             "现代404公寓与古代客栈通过一扇门相连",
+        &ImageRules::default(),
         );
 
         assert!(context.contains("项目模板：穿越剧场"));
@@ -686,11 +798,12 @@ mod tests {
             false,
             false,
             Some("半身人像特写"),
+        &ImageRules::default(),
         );
         assert!(prompt.contains("服装完整入画，不裁切"));
         assert!(!prompt.contains("半身人像特写"));
         assert!(
-            polish_system_prompt("输出四视图手册", "", "", "role", false).contains("禁止写入描述")
+            polish_system_prompt("输出四视图手册", "", "", "role", false, &ImageRules::default()).contains("禁止写入描述")
         );
     }
 
@@ -702,6 +815,7 @@ mod tests {
             "穿越题材，古代人物来到现代都市",
             "scene",
             false,
+        &ImageRules::default(),
         );
 
         assert!(prompt.contains("不新增未提及的道具"));
@@ -745,6 +859,7 @@ mod tests {
             false,
             false,
             None,
+        &ImageRules::default(),
         );
 
         assert!(prompt.contains("最高优先级原始场景事实：狭小陈旧的现代单身公寓"));
@@ -773,6 +888,7 @@ mod tests {
             false,
             false,
             None,
+        &ImageRules::default(),
         );
 
         assert!(prompt.contains("古代木构客栈"));
@@ -835,6 +951,7 @@ mod tests {
     fn storyboard_generation_removes_dialogue_and_audio_metadata() {
         let prompt = storyboard_generation_prompt(
             "【画面】@图1 坐在床边；台词：甲：『你好』；音效：脚步声\n【风格】写实，16:9",
+        &ImageRules::default(),
         );
         assert!(prompt.contains("@图1 坐在床边"));
         assert!(prompt.contains("禁止出现任何文字"));

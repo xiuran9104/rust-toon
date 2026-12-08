@@ -377,8 +377,13 @@ async fn project_context(state: &ToonState, request: &ChatRequest) -> Result<Str
         mode,
         director_manual,
     ) = project.ok_or_else(|| AppError::not_found("project not found"))?;
-    let world_context =
-        crate::toonflow_asset_prompt::project_world_context(&project_template, &kind, &intro);
+    let image_rules = crate::toonflow_asset_prompt::ImageRules::load(&state.pool).await;
+    let world_context = crate::toonflow_asset_prompt::project_world_context(
+        &project_template,
+        &kind,
+        &intro,
+        &image_rules,
+    );
     if request.agent_type == "scriptAgent" {
         let chapters: Vec<(i32, bool)> = sqlx::query_as(
             "SELECT chapter_index,event_state=1 AND COALESCE(event,'')<>''
@@ -473,8 +478,14 @@ async fn project_context(state: &ToonState, request: &ChatRequest) -> Result<Str
         let script_context = script
             .map(|(n, c)| format!("\n当前剧本：{n}\n剧本内容：{c}"))
             .unwrap_or_default();
+        let world_priority = crate::toonflow_prompt_store::load(
+            &state.pool,
+            "productionWorldPriority",
+            PRODUCTION_WORLD_PRIORITY,
+        )
+        .await;
         Ok(format!(
-            "## 生产上下文\n项目：{name}\n项目模板：{project_template}\n项目题材：{kind}\n项目描述：{intro}\n世界观上下文：{world_context}\n视觉风格：{style}\n导演手册：{director_manual}\n图像模型：{}\n视频模型：{}\n视频画幅：{ratio}\n视频生成模式：{mode}\n分镜面板写入模式：{}{script_context}\n\n世界观优先级：用户当前明确修改 > 当前剧本、项目描述与已确认资产事实 > 选定画风和导演技法 > 通用默认值。画风只控制表现技法与审美，不得替换项目描述和剧本中明确的时代、人物、地点或道具。",
+            "## 生产上下文\n项目：{name}\n项目模板：{project_template}\n项目题材：{kind}\n项目描述：{intro}\n世界观上下文：{world_context}\n视觉风格：{style}\n导演手册：{director_manual}\n图像模型：{}\n视频模型：{}\n视频画幅：{ratio}\n视频生成模式：{mode}\n分镜面板写入模式：{}{script_context}\n\n{world_priority}",
             image_model_label,
             video_model_label,
             if mode == "text" {
@@ -531,11 +542,20 @@ async fn memory_context(state: &ToonState, request: &ChatRequest) -> Result<Stri
     )
     .await
     .map_err(|_| AppError::internal("failed to retrieve relevant agent memory"))?;
-    Ok(format!(
-        "## Memory\n以下是内部记忆，不要主动说明记忆机制。\n相关记忆：\n{}\n历史摘要：\n{}\n近期对话：\n{recent}",
-        relevant.join("\n"),
-        summaries.into_iter().rev().collect::<Vec<_>>().join("\n"),
-    ))
+    // The memory block is the editable `agentMemoryContext` prompt row.
+    let template = crate::toonflow_prompt_store::load(
+        &state.pool,
+        "agentMemoryContext",
+        MEMORY_CONTEXT,
+    )
+    .await;
+    Ok(template
+        .replace("{relevant}", &relevant.join("\n"))
+        .replace(
+            "{summaries}",
+            &summaries.into_iter().rev().collect::<Vec<_>>().join("\n"),
+        )
+        .replace("{recent}", &recent))
 }
 
 pub(crate) async fn add_memory(
@@ -544,23 +564,27 @@ pub(crate) async fn add_memory(
     isolation: &str,
     role: &str,
     content: &str,
+    project_id: i64,
 ) -> Result<i64, AppError> {
     let id: i64 = sqlx::query_scalar("INSERT INTO toonflow.agent_memories(agent_type,isolation_key,role,content,create_time) VALUES($1,$2,$3,$4,$5) RETURNING id").bind(agent).bind(isolation).bind(role).bind(content).bind(now_ms()).fetch_one(&state.pool).await.map_err(|_|AppError::internal("failed to save agent memory"))?;
     toonflow_agent_runtime::store_memory_embedding(&state.pool, id, content).await;
-    let agent_key = if agent == "scriptAgent" {
-        "scriptAgent:decisionAgent"
-    } else {
-        "productionAgent:decisionAgent"
-    };
-    summarize_if_needed(state, agent, isolation, agent_key).await;
+    summarize_if_needed(state, agent, isolation, project_id).await;
     Ok(id)
 }
+
+/// Layout of the memory block. The editable copy is the `agentMemoryContext`
+/// row of the prompt table.
+pub(crate) const MEMORY_CONTEXT: &str = "## Memory\n以下是内部记忆，不要主动说明记忆机制。\n相关记忆：\n{relevant}\n历史摘要：\n{summaries}\n近期对话：\n{recent}";
+
+/// Instruction for compressing finished exchanges into a summary. The
+/// editable copy is the `agentMemorySummary` row of the prompt table.
+pub(crate) const MEMORY_SUMMARY: &str = "将对话压缩为{max}字以内的事实摘要，只输出摘要。";
 
 async fn summarize_if_needed(
     state: &ToonState,
     agent_type: &str,
     isolation_key: &str,
-    agent_key: &str,
+    project_id: i64,
 ) {
     let messages_per_summary =
         toonflow_agent_runtime::setting_usize(&state.pool, "messagesPerSummary", 6).await;
@@ -575,10 +599,19 @@ async fn summarize_if_needed(
         .map(|(_, r, c)| format!("{r}: {c}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let Ok(summary) = ai_client::text(
+    let instruction = crate::toonflow_prompt_store::load(
         &state.pool,
-        agent_key,
-        &format!("将对话压缩为{summary_max_length}字以内的事实摘要，只输出摘要。"),
+        "agentMemorySummary",
+        MEMORY_SUMMARY,
+    )
+    .await
+    .replace("{max}", &summary_max_length.to_string());
+    // Like every other agent call, the model is the project's chat model.
+    let Ok(summary) = ai_client::project_text(
+        &state.pool,
+        "universalAi",
+        project_id,
+        &instruction,
         &source,
     )
     .await
@@ -599,19 +632,57 @@ async fn summarize_if_needed(
     }
 }
 
-fn tool_guide(agent_type: &str) -> &'static str {
+/// Tool overview for the native tool-calling loops. It only names tools and
+/// their key arguments; the authoritative parameter shape is the tool schema.
+fn tool_catalog(agent_type: &str) -> &'static str {
     if agent_type == "scriptAgent" {
-        r#"可用工具：get_novel_events({chapterIndexs}), get_novel_text({chapterIndex}), get_script_content({ids}), run_sub_agent_storySkeleton({prompt}), run_sub_agent_adaptationStrategy({prompt}), run_sub_agent_script({prompt}), run_supervision_agent({prompt}), deepRetrieve({keyword})。
-自动生成剧本任务还可调用 save_scripts({scripts:[{name,content}]}）。剧本子 Agent 返回后必须调用它写入项目，未保存不得宣称完成。
-deepRetrieve 用于搜索历史对话中的关键信息，仅在用户要求回想时使用。
-需要调用工具时，仅输出一个或多个如下标签，不要编造结果：
-<tool_call>{"name":"工具名","arguments":{}}</tool_call>"#
+        "## 工具一览\n章节与读取：get_novel_events({chapterIndexs})、get_novel_text({chapterIndex})、get_script_content({ids})、get_planData({key})。\n派发：run_sub_agent_storySkeleton({prompt})、run_sub_agent_adaptationStrategy({prompt})、run_sub_agent_script({prompt})、run_supervision_agent({prompt})。\n保存：save_scripts()。不传参数：把剧本子 Agent 已生成的工作区断点全部写入项目（推荐，正文不经模型转写）；也可传 scripts:[{name,content}]。全部集数完成后必须调用它，未保存不得宣称完成。\n技能与记忆：use_skill({path})、read_skill_file({path})、deepRetrieve({keyword})。deepRetrieve 只检索历史对话记忆，不读取实时工作区数据。\n参数以工具定义为准。"
     } else {
-        r#"可用工具：get_flowData({key}), set_flowData({key,value}), add_deriveAsset({assetsId,appearanceId,id,name,desc}), del_deriveAsset({id}), generate_deriveAsset({ids,concurrentCount}), add_flowData_storyboard({videoDesc,prompt,sceneKey,track,duration,associateAssetsIds,shouldGenerateImage}), update_storyboard({id,...}), generate_storyboard({ids,concurrentCount}), delete_storyboard({ids}), get_video_workbench({}), generate_video_prompt({trackId}), update_video_prompt({trackId,prompt}), select_video({trackId,videoId}), deepRetrieve({keyword}), run_sub_agent_derive_assets({prompt}), run_sub_agent_generate_assets({prompt}), run_sub_agent_director_plan({prompt}), run_sub_agent_storyboard_gen({prompt}), run_sub_agent_image_edit({prompt}), run_sub_agent_storyboard_panel({prompt}), run_sub_agent_storyboard_table({prompt}), run_sub_agent_supervision({prompt})。
-deepRetrieve 只检索当前项目与当前剧本的生产对话记忆，不读取实时工作区数据。
-需要调用工具时，仅输出一个或多个如下标签，不要编造结果：
-<tool_call>{"name":"工具名","arguments":{}}</tool_call>"#
+        "## 工具一览\n派发：run_sub_agent_director_plan({prompt})、run_sub_agent_derive_assets({prompt})、run_sub_agent_generate_assets({prompt})、run_sub_agent_storyboard_table({prompt})、run_sub_agent_storyboard_panel({prompt})、run_sub_agent_storyboard_gen({prompt})、run_sub_agent_image_edit({prompt})、run_sub_agent_supervision({prompt})。\n工作区：get_flowData({key})、set_flowData({key,value})、add_deriveAsset({assetsId,appearanceId,id,name,desc})、del_deriveAsset({assetsId,id})、generate_deriveAsset({ids,concurrentCount})、add_flowData_storyboard({videoDesc,sceneKey,sceneStateKey,sceneStateParentKey,sceneStateDescription,track,duration,prompt,associateAssetsIds,shouldGenerateImage})、update_storyboard({id,...})、generate_storyboard({ids,concurrentCount})、delete_storyboard({ids})。\n视频工作台：get_video_workbench({})、generate_video_prompt({trackId})、update_video_prompt({trackId,prompt})、select_video({trackId,videoId})。\n技能与记忆：use_skill({path})、read_skill_file({path})、deepRetrieve({keyword})。deepRetrieve 只检索当前项目与当前剧本的生产对话记忆，不读取实时工作区数据。\n参数以工具定义为准。"
     }
+}
+
+/// Text-tag protocol, used only by the streaming fallback for models whose
+/// platform cannot call tools natively.
+fn tool_call_protocol() -> &'static str {
+    r#"当前通道不支持原生工具调用。需要调用工具时，仅输出一个或多个如下标签，不要编造结果：
+<tool_call>{"name":"工具名","arguments":{}}</tool_call>"#
+}
+
+/// Some models answer a native tool request with `<tool_call>` text tags in
+/// the message content instead of `tool_calls`. Promote complete, valid tags
+/// so the run keeps working rather than returning raw protocol text.
+fn promote_embedded_tool_calls(message: &mut Value) -> bool {
+    let has_native_calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if has_native_calls {
+        return false;
+    }
+    let Some(text) = message.get("content").and_then(Value::as_str) else {
+        return false;
+    };
+    let calls = parse_tool_calls(text);
+    if calls.is_empty() {
+        return false;
+    }
+    let promoted = calls
+        .into_iter()
+        .map(|(name, arguments)| {
+            json!({
+                "id": format!("call_{}", uuid::Uuid::new_v4().simple()),
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            })
+        })
+        .collect::<Vec<_>>();
+    let Some(object) = message.as_object_mut() else {
+        return false;
+    };
+    object.insert("tool_calls".into(), Value::Array(promoted));
+    object.insert("content".into(), Value::Null);
+    true
 }
 
 fn thinking_instruction(enabled: bool, level: i32) -> &'static str {
@@ -626,11 +697,26 @@ fn thinking_instruction(enabled: bool, level: i32) -> &'static str {
     }
 }
 
-fn pipeline_rule(agent_type: &str) -> &'static str {
-    if agent_type == "scriptAgent" {
-        "\n\n## 流水线铁律\n1. 阶段必须串行：故事骨架 → 改编策略 → 剧本编写，禁止跳过或合并\n2. 阶段1故事骨架、阶段2改编策略完成后必须分别调用 run_supervision_agent 审核，并把审核报告展示给用户\n3. 用户确认阶段1/2审核结果后才能进入下一阶段\n4. 阶段3不调用监督层：必须按集序为每一集单独调用 run_sub_agent_script，每次只生成一集；全部集数完成后统一调用 save_scripts 写入，未保存不得宣称完成。工作区 scriptEpisodes 中已有的集数视为已完成的断点存档，直接纳入 save_scripts 保存或按需微调，禁止整集重新生成\n5. 用户给出明确原著章节范围但未指定集数或单集时长时，必须先调用 get_novel_events 读取该范围，依据事件数量、密度和情节完整性，主动给出明确的推荐集数、单集时长及简短理由，再等待用户确认；禁止仅显示“待确认”或继续把同一问题原样抛给用户\n6. 项目参数未全部确认前，不得调用任何生成或保存工具"
+/// Execution discipline shared by the production sub-agents. The editable copy
+/// is the `productionExecutorRules` row of the prompt table.
+pub(crate) const PRODUCTION_EXECUTOR_RULES: &str = "\n\n## 生产执行约束\n1. 剧本是只读输入，不重新生成。项目描述和当前剧本决定世界观与时代事实，画风和导演手册只提供审美及镜头技法；古今混合题材必须逐元素保留各自年代。\n2. 基础人物禁止直接进入分镜：分镜只能引用人物衍生形象，同一造型跨场复用，禁止重复生成；瞬时表情、动作和局部特写留在分镜描述中。\n3. 衍生图片和分镜图属于付费生成，只处理用户确认的范围。重试前先读取任务与媒体状态，只重试失败或缺失项，不得为已完成内容重复付费生成。\n4. 每阶段必须读取实时工作区并以实际保存结果为完成依据。已有内容在原版本上修改，禁止只用文字声称写入或生成完成。";
+
+/// Priority of project facts over style and manuals, closing the production
+/// context of every production agent. The editable copy is the
+/// `productionWorldPriority` row of the prompt table.
+pub(crate) const PRODUCTION_WORLD_PRIORITY: &str = "世界观优先级：用户当前明确修改 > 当前剧本、项目描述与已确认资产事实 > 选定画风和导演技法 > 通用默认值。画风只控制表现技法与审美，不得替换项目描述和剧本中明确的时代、人物、地点或道具。专业手册不得覆盖项目事实或用户明确修改。";
+
+/// Decision-layer pipeline rules. The decision skill carries them; this text
+/// is appended only while the stored skill lacks the marker.
+pub(crate) fn decision_rule(agent_type: &str) -> toonflow_agent_runtime::SkillRule {
+    let text = if agent_type == "scriptAgent" {
+        "\n\n## 流水线铁律\n1. 阶段必须串行：故事骨架 → 改编策略 → 剧本编写，禁止跳过或合并\n2. 阶段1故事骨架、阶段2改编策略完成后必须分别调用 run_supervision_agent 审核，并把审核报告展示给用户\n3. 用户确认阶段1/2审核结果后才能进入下一阶段\n4. 阶段3不调用监督层：必须按集序为每一集单独调用 run_sub_agent_script，每次只生成一集；每集完成后服务端自动存入工作区断点，全部集数完成后调用一次 save_scripts（不传参数）把断点入库，决策层不转写正文，未保存不得宣称完成。已完成的集数（返回结果或工作区断点中已有）视为断点存档，禁止整集重新生成\n5. 用户给出明确原著章节范围但未指定集数或单集时长时，必须先调用 get_novel_events 读取该范围，依据各章核心事件的数量与情节完整性，主动给出明确的推荐集数、单集时长及简短理由，再等待用户确认；禁止仅显示“待确认”或继续把同一问题原样抛给用户\n6. 项目参数未全部确认前，不得调用任何生成或保存工具"
     } else {
-        "\n\n## 生产流水线铁律\n1. 默认顺序：导演规划 → 按需人物造型衍生分析 → 用户确认后生成所需衍生图片 → 分镜表与监制审核 → 分镜面板 → 按需生成分镜图。\n2. 衍生资产只表示稳定、可复用且会改变整体识别外观的状态；瞬时表情、动作和局部特写留在分镜描述中。现有同一造型必须跨场复用，禁止重复生成。\n3. 项目描述和当前剧本决定世界观与时代事实；画风和导演手册只提供审美及镜头技法。古今混合题材必须逐元素保留各自年代。\n4. 每阶段必须读取实时工作区并以实际保存结果为完成依据。已有内容在原版本上修改，禁止只用文字声称写入或生成完成。\n5. 付费图片生成只处理用户确认的资产或分镜；重试前先读取任务与媒体状态，只重试失败或缺失项。\n6. 分镜表保存后必须使用最新版本自动复审；用户修改内容后旧审核结论失效。"
+        "\n\n## 生产流水线铁律\n1. 默认顺序：导演规划 → 按需人物造型衍生分析 → 用户确认后生成所需衍生图片 → 分镜表（保存后自动复审）→ 分镜面板 → 按需生成分镜图。剧本是只读输入，不重新生成。\n2. 基础人物禁止直接进入分镜：分镜只能引用人物衍生形象，同一造型跨场复用，禁止重复生成；瞬时表情、动作和局部特写留在分镜描述中。\n3. 衍生图片属于付费生成，只处理用户确认的资产；图片未就绪只阻挡依赖它的步骤（分镜图、视频），不阻挡导演规划和分镜表。\n4. 项目描述和当前剧本决定世界观与时代事实；画风和导演手册只提供审美及镜头技法。古今混合题材必须逐元素保留各自年代。\n5. 每阶段必须读取实时工作区并以实际保存结果为完成依据。已有内容在原版本上修改，禁止只用文字声称写入或生成完成。\n6. 重试前先读取任务与媒体状态，只重试失败或缺失项，不得为已完成内容重复付费生成。\n7. 分镜表保存后工具会基于最新版本自动复审并返回评分，同一轮不再重复调用监制；用户修改内容后旧审核结论失效。\n8. 视频生成、配音和成片导出不在 Agent 流程内，引导用户前往视频工作台。"
+    };
+    toonflow_agent_runtime::SkillRule {
+        marker: "<!-- toonflow-rules:pipeline -->",
+        text,
     }
 }
 
@@ -730,19 +816,19 @@ fn tool_def(name: &str) -> Value {
             json!({"type":"function","function":{"name":"run_sub_agent_adaptationStrategy","description":"派发任务给「编剧」执行层子Agent，进行改编策略制定（阶段2）。阶段1审核通过后调用。仅需传入prompt参数。完成后必须调用run_supervision_agent审核。","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"派发给子Agent的执行指令（正文≤100字），需在头部附带【项目配置】"}},"required":["prompt"]}}})
         }
         "run_sub_agent_script" => {
-            json!({"type":"function","function":{"name":"run_sub_agent_script","description":"【阶段3】派发剧本编写任务给「编剧」执行层子Agent。每次调用只生成一集剧本。必须按集序逐集调用，全部集数完成后统一调用save_scripts写入。仅需传入prompt参数。","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"派发给子Agent的执行指令（正文≤100字），需指定当前第几集和总集数（如：请编写第1/3集剧本）"}},"required":["prompt"]}}})
+            json!({"type":"function","function":{"name":"run_sub_agent_script","description":"【阶段3】派发剧本编写任务给「编剧」执行层子Agent。每次调用只生成一集剧本。必须按集序逐集调用；每集完成后服务端自动存入工作区断点，全部集数完成后调用一次save_scripts（不传参数）入库。仅需传入prompt参数。","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"派发给子Agent的执行指令（正文≤100字），需指定当前第几集和总集数（如：请编写第1/3集剧本）"}},"required":["prompt"]}}})
         }
         "run_supervision_agent" => {
             json!({"type":"function","function":{"name":"run_supervision_agent","description":"派发审核任务给「编辑」监督层子Agent。阶段1和阶段2的子Agent正常完成后必须立即调用，不可跳过。审核返回A/B/C/D评分，决策层必须展示报告并等待用户回复后才继续。","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"审核指令，指定审核对象和维度"}},"required":["prompt"]}}})
         }
         "save_scripts" => {
-            json!({"type":"function","function":{"name":"save_scripts","description":"将生成的剧本批量写入项目数据库。子Agent完成剧本编写后必须调用此工具保存，未保存不得宣称完成。","parameters":{"type":"object","properties":{"scripts":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"剧本名称"},"content":{"type":"string","description":"剧本完整内容"}},"required":["name","content"]},"description":"剧本数组"}},"required":["scripts"]}}})
+            json!({"type":"function","function":{"name":"save_scripts","description":"将生成的剧本写入项目数据库。不传参数：直接保存剧本子Agent已完成的工作区断点（推荐，正文不会被改写）；传入scripts时按给定列表保存。全部集数完成后必须调用此工具，未保存不得宣称完成。","parameters":{"type":"object","properties":{"scripts":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"剧本名称"},"content":{"type":"string","description":"剧本完整内容"}},"required":["name","content"]},"description":"剧本数组；不传则保存工作区断点中的全部剧本"}}}}})
         }
         "deepRetrieve" => {
-            json!({"type":"function","function":{"name":"deepRetrieve","description":"搜索历史对话和记忆中的相关信息。仅在用户明确要求回想、回顾、查看之前的内容时才调用。决策层不主动调用此工具。","parameters":{"type":"object","properties":{"keyword":{"type":"string","description":"搜索关键词"}},"required":["keyword"]}}})
+            json!({"type":"function","function":{"name":"deepRetrieve","description":"搜索历史对话和记忆中的相关信息（项目进度、历史产出摘要、审核记录）。是否主动调用以当前 Agent 的技能指令为准；不用于读取实时工作区数据。","parameters":{"type":"object","properties":{"keyword":{"type":"string","description":"搜索关键词"}},"required":["keyword"]}}})
         }
         "use_skill" => {
-            json!({"type":"function","function":{"name":"use_skill","description":"加载动态Skill内容。需要专项技法参考时使用，传入skill文件路径即可获取完整内容。","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Skill文件路径，如 production_skills/storyboard_prompt_techniques"}},"required":["path"]}}})
+            json!({"type":"function","function":{"name":"use_skill","description":"加载动态Skill内容。需要专项技法参考时使用，传入skill文件路径即可获取完整内容。","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Skill文件路径（含 .md），如 production_skills/storyboard_prompt_techniques.md"}},"required":["path"]}}})
         }
         "read_skill_file" => {
             json!({"type":"function","function":{"name":"read_skill_file","description":"读取已列出的动态 Skill 资源文件。","parameters":{"type":"object","properties":{"path":{"type":"string","description":"skill_list 中的安全相对路径"}},"required":["path"]}}})
@@ -764,7 +850,7 @@ fn tool_def(name: &str) -> Value {
             json!({"type":"function","function":{"name":"generate_deriveAsset","description":"生成人物衍生图片并等待整批任务完成，返回实际媒体状态；失败时返回原因。传入已获用户授权的资产ID，可设置并发数。","parameters":{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"concurrentCount":{"type":"integer"}},"required":["ids"]}}})
         }
         "add_flowData_storyboard" => {
-            json!({"type":"function","function":{"name":"add_flowData_storyboard","description":"向分镜面板新增一条分镜记录。首位帧 prompt 中每个角色 @图N 必须作为主语独立写明基础姿态和承托物，不能只作为他人视线或动作的宾语；没有明确转换动作时逐镜展开上一镜姿态。sceneKey 必须取分镜表当前场标题并规范为 scN；sceneStateKey 表示同场景内的累计物理状态，初始为 base，门/桌损坏后改用稳定的新状态键。","parameters":{"type":"object","properties":{"videoDesc":{"type":"string"},"prompt":{"type":["string","null"]},"sceneKey":{"type":"string","pattern":"^sc[1-9][0-9]*$"},"sceneStateKey":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},"sceneStateParentKey":{"type":["string","null"],"description":"当前状态的前置状态键；base 必须为 null"},"sceneStateDescription":{"type":"string","description":"当前状态相对前态的可见变化；base 应说明初始状态，同一状态各镜必须一致"},"track":{"type":"string"},"duration":{"type":"integer"},"associateAssetsIds":{"type":["array","null"],"items":{"type":"integer"}},"shouldGenerateImage":{"type":"string"}},"required":["videoDesc","sceneKey","sceneStateKey","sceneStateParentKey","sceneStateDescription","track","duration"]}}})
+            json!({"type":"function","function":{"name":"add_flowData_storyboard","description":"向分镜面板新增一条分镜记录。首位帧 prompt 中每个角色 @图N 必须作为主语独立写明基础姿态和承托物，不能只作为他人视线或动作的宾语；没有明确转换动作时逐镜展开上一镜姿态。sceneKey 必须取分镜表当前场标题并规范为 scN；sceneStateKey 表示同场景内的累计物理状态，初始为 base，门/桌损坏后改用稳定的新状态键。","parameters":{"type":"object","properties":{"videoDesc":{"type":"string"},"prompt":{"type":["string","null"]},"sceneKey":{"type":"string","pattern":"^sc[1-9][0-9]*$"},"sceneStateKey":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},"sceneStateParentKey":{"type":["string","null"],"description":"当前状态的前置状态键；base 必须为 null"},"sceneStateDescription":{"type":"string","description":"当前状态相对前态的可见变化；base 应说明初始状态，同一状态各镜必须一致"},"track":{"type":"string"},"duration":{"type":"integer"},"associateAssetsIds":{"type":["array","null"],"items":{"type":"integer"}},"shouldGenerateImage":{"type":["boolean","string"],"description":"是否生成本镜分镜图：首位帧模式传 true，纯文本多参模式传 false"}},"required":["videoDesc","sceneKey","sceneStateKey","sceneStateParentKey","sceneStateDescription","track","duration"]}}})
         }
         "update_storyboard" => {
             json!({"type":"function","function":{"name":"update_storyboard","description":"更新已有分镜记录的字段、场景状态或当前画面真实可见的资产。提示词中 @图N 必须与 associateAssetsIds 顺序一一对应；每个角色 @图N 必须作为主语独立写明基础姿态和承托物，不能只作为他人视线或动作的宾语。","parameters":{"type":"object","properties":{"id":{"type":"integer"},"videoDesc":{"type":"string"},"prompt":{"type":"string"},"sceneKey":{"type":"string","pattern":"^sc[1-9][0-9]*$"},"sceneStateKey":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},"sceneStateParentKey":{"type":["string","null"]},"sceneStateDescription":{"type":"string"},"track":{"type":"string"},"duration":{"type":"integer"},"associateAssetsIds":{"type":"array","items":{"type":"integer"}},"shouldGenerateImage":{"type":"boolean"}},"required":["id"]}}})
@@ -788,19 +874,19 @@ fn tool_def(name: &str) -> Value {
             json!({"type":"function","function":{"name":"select_video","description":"从指定轨道的成功候选视频中确认选用一个视频。","parameters":{"type":"object","properties":{"trackId":{"type":"integer"},"videoId":{"type":"integer"}},"required":["trackId","videoId"]}}})
         }
         "run_sub_agent_derive_assets" => {
-            json!({"type":"function","function":{"name":"run_sub_agent_derive_assets","description":"【阶段2】派发衍生资产分析任务给执行层「执行导演」子Agent。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
+            json!({"type":"function","function":{"name":"run_sub_agent_derive_assets","description":"【阶段2】派发人物造型衍生分析任务给执行层子Agent：逐个出场人物核对造型并写入衍生资产。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
         }
         "run_sub_agent_generate_assets" => {
-            json!({"type":"function","function":{"name":"run_sub_agent_generate_assets","description":"【阶段3】派发衍生资产生成任务给执行层子Agent。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
+            json!({"type":"function","function":{"name":"run_sub_agent_generate_assets","description":"【阶段3】派发人物衍生图片生成任务给执行层子Agent。传入已获用户确认的范围；工具会等待整批图片结束并返回实际媒体状态。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
         }
         "run_sub_agent_director_plan" => {
             json!({"type":"function","function":{"name":"run_sub_agent_director_plan","description":"【阶段1】派发导演规划任务给执行层「执行导演」子Agent。分析剧本、拆分场次、输出拍摄计划。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
         }
         "run_sub_agent_storyboard_gen" => {
-            json!({"type":"function","function":{"name":"run_sub_agent_storyboard_gen","description":"【阶段6】派发分镜图生成任务给执行层子Agent。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
+            json!({"type":"function","function":{"name":"run_sub_agent_storyboard_gen","description":"【阶段6】派发分镜图生成任务给执行层子Agent。只提交指令指定的分镜 ID，不会扩大为全部分镜。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
         }
         "run_sub_agent_image_edit" => {
-            json!({"type":"function","function":{"name":"run_sub_agent_image_edit","description":"派发分镜图片编辑任务给执行层子Agent。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
+            json!({"type":"function","function":{"name":"run_sub_agent_image_edit","description":"派发图片编辑指令规划任务给执行层子Agent：为图片流节点生成一条可直接使用的中文编辑指令，不生成图片。prompt 只需写明目标类型，如「为 targetType=storyboard 的图片编辑节点生成编辑指令」（storyboard/role/costume/scene/tool）。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
         }
         "run_sub_agent_storyboard_panel" => {
             json!({"type":"function","function":{"name":"run_sub_agent_storyboard_panel","description":"【阶段5】派发分镜面板写入任务给执行层子Agent。将分镜表逐条写入面板。","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}})
@@ -868,6 +954,7 @@ pub(crate) async fn run_scoped_production_agent_with_emitter(
             "storyboardTableAgent" => "分镜表",
             "storyboardPanelAgent" => "分镜面板",
             "storyboardGenAgent" => "分镜图",
+            "imageEditAgent" => "图片编辑规划",
             "supervisionAgent" => "监制审核",
             _ => "生产执行",
         };
@@ -925,10 +1012,18 @@ async fn run_scoped_production_agent_inner(
         .map(|(path, name, description)| format!("- {name}（{description}）：{path}"))
         .collect::<Vec<_>>()
         .join("\n");
+    // Execution discipline is an editable prompt row. The world-priority
+    // rule already closes the project context inside `system`.
+    let executor_rules = crate::toonflow_prompt_store::load(
+        &state.pool,
+        "productionExecutorRules",
+        PRODUCTION_EXECUTOR_RULES,
+    )
+    .await;
     let mut messages = vec![
         json!({"role":"system","content":format!(
-            "{system}\n\n当前阶段仅允许这些工具：{}。写入权限以此列表为准。\n\n当前阶段可用 Skill：\n{skill_guide}\n按需调用 use_skill 读取完整内容。专业手册不得覆盖项目事实或用户明确修改。\n{}",
-            allowed_tools.join(", "), pipeline_rule("productionAgent")
+            "{system}\n\n当前阶段仅允许这些工具：{}。写入权限以此列表为准。\n\n当前阶段可用 Skill：\n{skill_guide}\n按需调用 use_skill 读取完整内容。{executor_rules}",
+            allowed_tools.join(", ")
         )}),
         json!({"role":"user","content":prompt}),
     ];
@@ -1054,10 +1149,11 @@ async fn run_native_tools(
         .await;
         heartbeat.abort();
         let raw = raw?;
-        let message = raw
+        let mut message = raw
             .pointer("/choices/0/message")
             .cloned()
             .ok_or_else(|| "模型工具响应缺少 message".to_string())?;
+        promote_embedded_tool_calls(&mut message);
         let calls = message
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -1105,8 +1201,25 @@ async fn run_native_tools(
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
-            let arguments: Value =
-                serde_json::from_str(arguments).map_err(|_| "工具参数不是合法 JSON".to_string())?;
+            // A malformed argument payload is handed back so the model can
+            // correct it, instead of failing the whole run.
+            let arguments: Value = match serde_json::from_str(arguments) {
+                Ok(arguments) => arguments,
+                Err(_) => {
+                    let error = "工具参数不是合法 JSON，请修正参数后重新调用";
+                    record_run_event(
+                        &state.pool,
+                        run_id,
+                        "tool_result",
+                        json!({"tool": name, "success": false, "error": error}),
+                    )
+                    .await;
+                    messages.push(
+                        json!({"role":"tool","tool_call_id":call_id,"content":json!({"error":error}).to_string(),"success":false}),
+                    );
+                    continue;
+                }
+            };
             let tool_request = toonflow_agent_tools::ToolRequest {
                 emitter: None,
                 lease: Some(RunLease::AgentRun(run_id)),
@@ -1175,18 +1288,24 @@ async fn run_with_tools(
                 .join(", ")
         )
     };
+    // The decision skill carries its pipeline rules; the built-in text is
+    // appended only while the stored skill does not.
+    let rule = decision_rule(&request.agent_type);
     let complete_system = format!(
         "{primary_skill}\n\n{system}\n\n{}{}\n{}{}",
-        tool_guide(&request.agent_type),
+        tool_catalog(&request.agent_type),
         skill_guide,
         thinking_instruction(request.think, request.think_level),
-        pipeline_rule(&request.agent_type)
+        toonflow_agent_runtime::missing_rules(&primary_skill, std::slice::from_ref(&rule))
     );
     match run_native_tools(state, request, agent_key, &complete_system, run_id).await {
         Ok(output) => return Ok(output),
         Err(error) if !error.contains("暂不支持工具调用") => return Err(error),
         Err(_) => {}
     }
+    // Only the text-tag fallback for platforms without native tool calling
+    // gets the `<tool_call>` protocol; the native loops never see it.
+    let fallback_system = format!("{complete_system}\n\n{}", tool_call_protocol());
     let mut prompt = request.content.clone();
     for attempt in 0..4 {
         // durable 第二阶段：每轮续租 90 秒并感知跨副本取消；任一副本
@@ -1210,7 +1329,7 @@ async fn run_with_tools(
             &state.pool,
             agent_key,
             request.project_id,
-            &complete_system,
+            &fallback_system,
             &prompt,
             move |delta: String| {
                 let chunk = callback_batcher.push(&delta);
@@ -1313,6 +1432,7 @@ async fn perform_run(
         &request.isolation_key,
         "user",
         &request.content,
+        request.project_id,
     )
     .await
     .map_err(|error| format!("{error:?}"))?;
@@ -1338,6 +1458,7 @@ async fn perform_run(
                 &request.isolation_key,
                 "assistant",
                 &toonflow_agent_runtime::strip_xml_tags(&output),
+                request.project_id,
             )
             .await
             .map_err(|error| format!("{error:?}"))?;
@@ -1458,6 +1579,7 @@ async fn run_with_emitter_inner(
         &request.isolation_key,
         "user",
         &request.content,
+        request.project_id,
     )
     .await;
 
@@ -1485,10 +1607,12 @@ async fn run_with_emitter_inner(
         )
     };
 
-    let pipeline_rule = pipeline_rule(&request.agent_type);
+    let rule = decision_rule(&request.agent_type);
+    let pipeline_rule =
+        toonflow_agent_runtime::missing_rules(&primary_skill, std::slice::from_ref(&rule));
     let system = format!(
         "{primary_skill}\n\n{context}\n{memory}\n{}{}\n{}{pipeline_rule}",
-        tool_guide(&request.agent_type),
+        tool_catalog(&request.agent_type),
         skill_guide,
         thinking_instruction(request.think, request.think_level),
     );
@@ -1561,10 +1685,11 @@ async fn run_with_emitter_inner(
                 .ok();
         }
 
-        let message = raw
+        let mut message = raw
             .pointer("/choices/0/message")
             .cloned()
             .ok_or_else(|| "模型工具响应缺少 message".to_string())?;
+        promote_embedded_tool_calls(&mut message);
 
         let calls = message
             .get("tool_calls")
@@ -1591,6 +1716,7 @@ async fn run_with_emitter_inner(
                 &request.isolation_key,
                 "assistant",
                 &toonflow_agent_runtime::strip_xml_tags(&text),
+                request.project_id,
             )
             .await;
             return Ok(text);
@@ -2170,9 +2296,122 @@ pub(crate) async fn clear_memory_records(
 mod tests {
     use super::{
         DeltaBatcher, build_resume_directive, format_chapter_ranges, parse_native_tool_arguments,
-        parse_tool_calls, pipeline_rule, stop_run_after_tool_failure, terminal_state_for_error,
-        tool_names,
+        MEMORY_CONTEXT, MEMORY_SUMMARY, PRODUCTION_EXECUTOR_RULES, PRODUCTION_WORLD_PRIORITY,
+        decision_rule, parse_tool_calls,
+        promote_embedded_tool_calls,
+        stop_run_after_tool_failure, terminal_state_for_error, tool_call_protocol,
+        tool_catalog, tool_def, tool_names,
     };
+
+    #[test]
+    fn native_tool_catalog_never_carries_the_text_tag_protocol() {
+        // Both native loops build their system prompt from the catalog; the
+        // `<tool_call>` protocol belongs to the text fallback only.
+        for agent_type in ["scriptAgent", "productionAgent"] {
+            let catalog = tool_catalog(agent_type);
+            assert!(!catalog.contains("<tool_call>"), "{agent_type}");
+            assert!(!catalog.contains("仅输出"), "{agent_type}");
+        }
+        assert!(tool_call_protocol().contains("<tool_call>"));
+    }
+
+    #[test]
+    fn embedded_tool_call_text_is_promoted_to_native_calls() {
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": "我来读取事件表。\n<tool_call>{\"name\":\"get_novel_events\",\"arguments\":{\"chapterIndexs\":[1,2]}}</tool_call>\n<tool_call>{\"name\":\"get_planData\",\"arguments\":{\"key\":\"scriptAgent\"}}</tool_call>"
+        });
+        assert!(promote_embedded_tool_calls(&mut message));
+        let calls = message["tool_calls"].as_array().expect("promoted calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "get_novel_events");
+        assert_eq!(calls[0]["type"], "function");
+        assert!(calls[0]["id"].as_str().is_some_and(|id| id.starts_with("call_")));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                calls[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap()["chapterIndexs"],
+            serde_json::json!([1, 2])
+        );
+        assert!(message["content"].is_null());
+    }
+
+    #[test]
+    fn embedded_tool_call_promotion_leaves_other_answers_untouched() {
+        // A final answer without valid tags, and a native tool call, stay as is.
+        let mut plain =
+            serde_json::json!({"role": "assistant", "content": "故事骨架已保存，请查看。"});
+        assert!(!promote_embedded_tool_calls(&mut plain));
+        assert_eq!(plain["content"], "故事骨架已保存，请查看。");
+        let mut invalid =
+            serde_json::json!({"role": "assistant", "content": "<tool_call>not json</tool_call>"});
+        assert!(!promote_embedded_tool_calls(&mut invalid));
+        let mut native = serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_planData", "arguments": "{}"}}]
+        });
+        assert!(!promote_embedded_tool_calls(&mut native));
+        assert_eq!(native["tool_calls"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memory_prompts_expose_their_placeholders() {
+        for placeholder in ["{relevant}", "{summaries}", "{recent}"] {
+            assert!(MEMORY_CONTEXT.contains(placeholder));
+        }
+        assert!(MEMORY_SUMMARY.contains("{max}"));
+    }
+
+    #[test]
+    fn executor_rules_keep_paid_generation_and_derivatives_safe() {
+        // Production sub-agents no longer receive the decision-layer rules;
+        // their shared discipline keeps the constraints that bind them.
+        assert!(PRODUCTION_EXECUTOR_RULES.contains("基础人物禁止直接进入分镜"));
+        assert!(PRODUCTION_EXECUTOR_RULES.contains("不得为已完成内容重复付费生成"));
+        assert!(PRODUCTION_EXECUTOR_RULES.contains("以实际保存结果为完成依据"));
+        assert!(PRODUCTION_WORLD_PRIORITY.contains("专业手册不得覆盖项目事实或用户明确修改"));
+    }
+
+    #[test]
+    fn production_pipeline_matches_the_alignment_plan() {
+        // docs/toonflow-agent-alignment-plan.md P1: the director plan may run
+        // first; paid derivative images only block the steps that use them.
+        let rule = decision_rule("productionAgent").text;
+        let director = rule.find("导演规划 → 按需人物造型衍生分析").expect("director first");
+        let generate = rule.find("用户确认后生成所需衍生图片").expect("generate stage");
+        let table = rule.find("分镜表（保存后自动复审）").expect("table stage");
+        assert!(director < generate && generate < table);
+        assert!(rule.contains("基础人物禁止直接进入分镜"));
+        assert!(rule.contains("图片未就绪只阻挡依赖它的步骤（分镜图、视频）"));
+        assert!(rule.contains("同一轮不再重复调用监制"));
+        assert!(rule.contains("视频生成、配音和成片导出不在 Agent 流程内"));
+    }
+
+    #[test]
+    fn sub_agent_tool_descriptions_share_the_pipeline_stage_numbering() {
+        let stage = |tool: &str| {
+            let definition = tool_def(tool);
+            let description = definition["function"]["description"]
+                .as_str()
+                .unwrap();
+            description[description.find('【').unwrap()..description.find('】').unwrap() + 3]
+                .to_string()
+        };
+        assert_eq!(stage("run_sub_agent_director_plan"), "【阶段1】");
+        assert_eq!(stage("run_sub_agent_derive_assets"), "【阶段2】");
+        assert_eq!(stage("run_sub_agent_generate_assets"), "【阶段3】");
+        assert_eq!(stage("run_sub_agent_storyboard_table"), "【阶段4】");
+        assert_eq!(stage("run_sub_agent_storyboard_panel"), "【阶段5】");
+        assert_eq!(stage("run_sub_agent_storyboard_gen"), "【阶段6】");
+        assert!(
+            tool_def("use_skill")["function"]["parameters"]["properties"]["path"]["description"]
+                .as_str()
+                .unwrap()
+                .ends_with(".md")
+        );
+    }
 
     #[test]
     fn delta_batcher_flushes_by_window_and_returns_tail() {
@@ -2256,7 +2495,7 @@ mod tests {
 
     #[test]
     fn script_pipeline_requires_concrete_recommendations_for_a_chapter_range() {
-        let rule = pipeline_rule("scriptAgent");
+        let rule = decision_rule("scriptAgent").text;
         assert!(rule.contains("主动给出明确的推荐集数、单集时长"));
         assert!(rule.contains("禁止仅显示“待确认”"));
         assert!(rule.contains("参数未全部确认前，不得调用任何生成或保存工具"));

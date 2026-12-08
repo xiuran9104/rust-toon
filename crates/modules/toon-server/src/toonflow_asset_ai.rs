@@ -94,10 +94,12 @@ async fn run(
     let context:Option<(String,String,String,String,Option<i64>)>=sqlx::query_as("SELECT p.art_style,p.project_type,p.type,p.intro,a.parent_asset_id FROM toonflow.assets a JOIN toonflow.projects p ON p.id=a.project_id WHERE a.id=$1 AND a.project_id=$2").bind(item.assets_id).bind(project_id).fetch_optional(pool).await.map_err(|e|e.to_string())?;
     let (manual_path, project_template, project_type, project_intro, parent) =
         context.ok_or_else(|| "资产不存在".to_string())?;
+    let image_rules = toonflow_asset_prompt::ImageRules::load(pool).await;
     let project_context = toonflow_asset_prompt::project_world_context(
         &project_template,
         &project_type,
         &project_intro,
+        &image_rules,
     );
     let (label, key) =
         manual_key(&item.type_, parent.is_some()).ok_or_else(|| "不支持的类型".to_string())?;
@@ -146,6 +148,7 @@ async fn run(
             &project_context,
             &item.type_,
             parent.is_some(),
+        &image_rules,
         ),
         &toonflow_asset_prompt::polish_user_prompt(label, &item.name, &item.describe),
     )
@@ -550,10 +553,12 @@ async fn make_image_inner(
     .map_err(|e| e.to_string())?;
     let (style, project_template, project_type, project_intro) =
         project.ok_or_else(|| "项目为空".to_string())?;
+    let image_rules = toonflow_asset_prompt::ImageRules::load(pool).await;
     let project_context = toonflow_asset_prompt::project_world_context(
         &project_template,
         &project_type,
         &project_intro,
+        &image_rules,
     );
     let asset: (Option<i64>, String, String) = sqlx::query_as(
         "SELECT parent_asset_id,coalesce(description,''),coalesce(prompt,'') FROM toonflow.assets WHERE id=$1 AND project_id=$2 AND type=$3",
@@ -657,6 +662,7 @@ async fn make_image_inner(
         derivative,
         !references.is_empty(),
         managed_instruction.as_deref(),
+    &image_rules,
     );
     let appearance = if item.type_ == "role" {
         format!(

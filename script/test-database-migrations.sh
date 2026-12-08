@@ -38,6 +38,7 @@ cargo test -p rust-toon-toon-server agent_job_database_tests -- --ignored --noca
 cargo test -p rust-toon-toon-server gateway_repair_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server task_pagination_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server agent_memory_database_tests -- --ignored --nocapture
+cargo test -p rust-toon-toon-server editable_rules_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server agent_event_retention_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server agent_run_lifecycle_database_tests -- --ignored --nocapture
 cargo test -p rust-toon-toon-server workflow_lease_database_tests -- --ignored --nocapture

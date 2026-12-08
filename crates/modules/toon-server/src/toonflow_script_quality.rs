@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+/// Built-in copy of the review policy. The editable copy is the
+/// `scriptSourcePolicy` row of the prompt table.
 pub(crate) const POLICY: &str = r#"
 ## 原著依据与修订规则（优先于模板的数量和爆款指标）
 事件表用于定位章节，不替代原文。涉及人物身份、游戏/直播规则、能力边界、交易条件和关键反转时，必须读取对应原文。原著不存在的内容不得以确定事实写入；无法核实时明确标为待核实，不推测补齐。

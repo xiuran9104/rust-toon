@@ -226,6 +226,37 @@ pub(crate) async fn load_skill(pool: &PgPool, path: &str) -> Result<String, Stri
     .ok_or_else(|| format!("Skill {path} 不存在或已停用"))
 }
 
+/// Style and director manuals were authored for a pipeline whose storyboard
+/// table carried lighting columns and BGM planning. This pipeline takes
+/// lighting from the scene reference image, plans no music, and its validators
+/// reject those terms, so every manual load also carries the adaptation rule.
+pub(crate) const MANUAL_PIPELINE_NOTE: &str = "【流水线适配声明（优先级高于手册）】\n本流水线由场景参考图承担光影与色调，且不规划配乐。手册中的光影方案、色调体系、色温、配乐与乐器等章节只用于理解风格氛围，不得写入任何输出字段（导演规划、分镜表、分镜面板提示词、videoDesc 均禁止出现光影、色调、配乐描述）。手册中依赖旧版分镜表列（角色动作、朝向、空间关系、情绪、光影氛围）的写法一律以当前七列分镜表为准，位置、朝向和动作从画面描述中获取。";
+
+/// Adaptation rule returned next to a `use_skill` result for manual entries.
+/// The content and its fingerprint stay those of the stored document, so a
+/// prompt trace still identifies the exact version the model was given.
+pub(crate) fn manual_pipeline_note(path: &str) -> Option<&'static str> {
+    path.starts_with("manual/").then_some(MANUAL_PIPELINE_NOTE)
+}
+
+/// A rule block carried by a stored skill. The runtime appends its built-in
+/// copy only while the skill lacks the marker, so an edited skill is the
+/// single source and an older or customised one keeps the previous behaviour.
+#[derive(Clone, Copy)]
+pub(crate) struct SkillRule {
+    pub marker: &'static str,
+    pub text: &'static str,
+}
+
+/// Built-in text of every rule the skill does not carry itself.
+pub(crate) fn missing_rules(skill: &str, rules: &[SkillRule]) -> String {
+    rules
+        .iter()
+        .filter(|rule| !skill.contains(rule.marker))
+        .map(|rule| rule.text)
+        .collect()
+}
+
 fn manual_values_for_agent(agent_key: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match agent_key {
         "productionAgent:decisionAgent" => (
@@ -437,12 +468,16 @@ pub(crate) async fn relevant_memories(
         .collect())
 }
 
+/// Instruction that picks the summaries relevant to a keyword. The editable
+/// copy is the `agentMemoryRetrievalJudge` row of the prompt table.
+pub(crate) const RETRIEVAL_JUDGE: &str = "判断哪些摘要与关键词直接相关。只输出相关摘要 ID 的 JSON 数组，例如 [1,2]；没有则输出 []。";
+
 pub(crate) async fn deep_retrieve(
     pool: &PgPool,
     agent_type: &str,
     isolation_key: &str,
     keyword: &str,
-    judge_agent_key: &str,
+    project_id: i64,
     limit: usize,
 ) -> Result<Vec<String>, String> {
     let rows: Vec<(i64, String, serde_json::Value, i64, Option<serde_json::Value>)> = sqlx::query_as(
@@ -478,10 +513,15 @@ pub(crate) async fn deep_retrieve(
         .map(|(_, _, id, content, _)| format!("{id}: {content}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let judged = crate::ai_client::text(
+    let instruction =
+        crate::toonflow_prompt_store::load(pool, "agentMemoryRetrievalJudge", RETRIEVAL_JUDGE)
+            .await;
+    // Like every other agent call, the model is the project's chat model.
+    let judged = crate::ai_client::project_text(
         pool,
-        judge_agent_key,
-        "判断哪些摘要与关键词直接相关。只输出相关摘要 ID 的 JSON 数组，例如 [1,2]；没有则输出 []。",
+        "universalAi",
+        project_id,
+        &instruction,
         &format!("关键词：{keyword}\n摘要：\n{candidates}"),
     )
     .await?;
@@ -525,9 +565,43 @@ pub(crate) async fn expand_related_messages(
 #[cfg(test)]
 mod tests {
     use super::{
-        ThinkingPart, ThinkingStream, manual_values_for_agent, parse_id_array,
+        MANUAL_PIPELINE_NOTE, SkillRule, ThinkingPart, ThinkingStream, manual_pipeline_note,
+        manual_values_for_agent, missing_rules, parse_id_array,
         production_skill_paths_for_agent, strip_xml_tags,
     };
+
+    #[test]
+    fn only_rules_the_skill_lacks_are_appended() {
+        let planning = SkillRule {
+            marker: "<!-- toonflow-rules:storyboard-planning -->",
+            text: "\n\n## 分镜规划强制顺序\n1. 先读数据",
+        };
+        let role = SkillRule {
+            marker: "<!-- toonflow-rules:role-binding -->",
+            text: "\n\n## 人物资产硬性规则\n只用衍生人物",
+        };
+        // A skill that carries one of two rules gets only the other.
+        let edited = "# 分镜表\n<!-- toonflow-rules:storyboard-planning -->\n## 我的顺序";
+        assert_eq!(
+            missing_rules(edited, &[planning, role]),
+            "\n\n## 人物资产硬性规则\n只用衍生人物"
+        );
+        // An older or customised skill keeps every built-in rule.
+        assert_eq!(
+            missing_rules("# 分镜表\n自定义内容", &[planning, role]),
+            format!("{}{}", planning.text, role.text)
+        );
+        assert_eq!(missing_rules(edited, &[planning]), "");
+    }
+
+    #[test]
+    fn manual_entries_carry_the_pipeline_adaptation_rule() {
+        assert_eq!(
+            manual_pipeline_note("manual/visual/2D_90s_japanese_anime/director_planning_style"),
+            Some(MANUAL_PIPELINE_NOTE)
+        );
+        assert_eq!(manual_pipeline_note("script_agent_decision.md"), None);
+    }
 
     #[test]
     fn strips_agent_protocol_xml_without_losing_text() {

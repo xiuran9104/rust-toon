@@ -8,6 +8,7 @@ use crate::{
     shared::require,
     toonflow_agent_episode_scope::*,
     toonflow_agent_read_tools, toonflow_agent_runtime, toonflow_agent_tool_record, toonflow_agents,
+    toonflow_agent_runtime::SkillRule,
     toonflow_asset_ai,
     toonflow_episode_renders::{ensure_project_access, ensure_script_in_project},
     toonflow_image_workflow,
@@ -57,6 +58,237 @@ fn parse_script_items(output: &str) -> Vec<(String, String)> {
     items
 }
 
+/// Episodes the script sub-agent finished but `save_scripts` has not
+/// persisted yet, in episode order.
+async fn pending_script_episodes(
+    pool: &sqlx::PgPool,
+    project_id: i64,
+) -> Result<Vec<(String, String)>, AppError> {
+    let data: Option<Value> = sqlx::query_scalar(
+        "SELECT data FROM toonflow.agent_work_data WHERE project_id=$1 AND episodes_id IS NULL AND key='scriptAgent'",
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| AppError::internal("failed to load script workspace"))?;
+    Ok(checkpointed_episodes(data.as_ref()))
+}
+
+fn checkpointed_episodes(data: Option<&Value>) -> Vec<(String, String)> {
+    let mut episodes: Vec<(String, String)> = data
+        .and_then(|data| data.get("scriptEpisodes"))
+        .and_then(Value::as_object)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(name, content)| {
+                    content
+                        .as_str()
+                        .map(|content| (name.clone(), sanitize_script_content(content)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    episodes.sort_by_key(|(name, _)| {
+        (
+            script_episode_number(name).unwrap_or(u32::MAX),
+            name.clone(),
+        )
+    });
+    episodes
+}
+
+/// Gates a production sub-agent skill carries. A skill that has the marker is
+/// the single source of that gate; the built-in text is appended only while
+/// the marker is missing, which keeps an older or customised skill behaving as
+/// before.
+const STORYBOARD_PLANNING_MARKER: &str = "<!-- toonflow-rules:storyboard-planning -->";
+const DIRECTOR_PLAN_FORMAT_MARKER: &str = "<!-- toonflow-rules:director-plan-format -->";
+const PANEL_ROUTING_MARKER: &str = "<!-- toonflow-rules:panel-routing -->";
+const STORYBOARD_GENERATION_MARKER: &str = "<!-- toonflow-rules:storyboard-generation -->";
+const ROLE_BINDING_MARKER: &str = "<!-- toonflow-rules:role-binding -->";
+
+const STORYBOARD_PLANNING_GATE: SkillRule = SkillRule {
+    marker: STORYBOARD_PLANNING_MARKER,
+    text: "\n\n## Toonflow 分镜规划强制执行顺序（不得跳步）\n1. 首轮只调用 get_flowData，依次读取 script、assets、scriptPlan；三项必须全部实际读取，禁止依靠记忆补写。\n2. 先在回复中输出简短的逐场结构化草案：逐条台词按4字/秒估时、划分不超过15秒的片段、写明相邻片段的桥梁元素、标出长台词拆镜点并核对全员视觉落点。\n3. 草案完成后保存完整 storyboardTable；标签内部必须是技能模板规定的 Markdown，禁止 JSON、XML 子标签和代码围栏。\n4. 每一行镜头必须能直接生成一张构图明确的静态关键帧：只允许一个时间点、一个机位、一个连续动作状态。禁止蒙太奇、快切、多景别、定格画面、用箭头串联多个动作或在同一行跨时间。\n5. 逐场维护“在场角色状态”：跨片段持续记录每个人物的入场、位置、基础姿态、承托物、朝向、持有物和离场。相邻镜头仍在同一空间且没有明确离场、转场、特写、反打或画外依据时，上一镜在场人物必须继续写入画面描述并绑定对应衍生资产；不得因本镜没有台词或主动作而让人物凭空消失。\n6. 画面描述必须逐镜展开本镜所有出镜人物的姓名、基础姿态、承托物、位置、朝向及相互空间关系；禁止用“同前”“保持原姿势”或上下文隐含替代。即使某人没有主动作，只要同框也必须明确描述，例如病床对话每一镜都要写患者仰躺在病床上、陪伴者坐在床边。只有明确写出坐起、下床、起身、站起等可见动作时才能改变既有姿态。\n7. 画面描述、运镜、音效不得出现光影色调词；画面描述不得重复服装、发型、五官、肤色等资产固有外观。\n8. 每镜含台词最低时长按：台词字数÷4 + 每处标点停顿0.4秒 + 1秒安全余量，最终向上取整；台词必须与剧本逐字一致。\n9. 只有本镜实际出现在画面中的人物、场景和物件才能绑定；每个已绑定资产都必须在该镜画面描述中明确出现，禁止把片段级资产整组复制到每一镜。\n10. 人物在当前场次存在 scenes 匹配的衍生形象时，必须引用该衍生资产的名称和ID，禁止继续引用基础人物。输出前逐镜自检，任一项不满足不得输出。",
+};
+const DIRECTOR_PLAN_FORMAT_GATE: SkillRule = SkillRule {
+    marker: DIRECTOR_PLAN_FORMAT_MARKER,
+    text: "\n\n## 输出格式强制要求\n<scriptPlan> 标签内部必须直接使用技能模板规定的 Markdown 表格、标题和列表。严禁输出 ```xml 代码围栏，严禁使用 <sceneSummaryTable>、<sceneNotes>、<scene>、<note> 等 XML 子标签，也不得把正文包装成 JSON 对象。",
+};
+const STORYBOARD_GENERATION_GATE: SkillRule = SkillRule {
+    marker: STORYBOARD_GENERATION_MARKER,
+    text: "\n\n## 分镜图生成强制流程\n1. 必须先调用 get_flowData 读取 storyboard 的最新分镜、状态、失败原因和资产绑定。\n2. 如果失败原因是已绑定 @图N 未描述或角色 @图N 缺少自身姿态，必须逐条核对本镜真实可见对象及上一镜角色状态，调用 update_storyboard 同时修正 prompt、videoDesc 和 associateAssetsIds。每个出镜角色必须作为主语写出基础姿态与承托物；“另一人物盯着 @图N”不能代替该角色自身描述。不可把本镜不出镜的人物强行写进提示词。\n3. 修复后才能调用 generate_storyboard；只提交委派范围或用户明确选中的 ID，禁止自动扩大为全部分镜。\n4. concurrentCount 默认使用 2，避免图片模型限流。",
+};
+const ROLE_BINDING_GATE: SkillRule = SkillRule {
+    marker: ROLE_BINDING_MARKER,
+    text: "\n\n## 人物资产硬性规则\n基础人物只是衍生关系的母资产，一律禁止写入分镜引用。画面中只要出现人物，必须按当前场次的 scenes 匹配并引用对应衍生人物的名称和 ID。如果没有匹配的衍生形象，必须停止写入并先补齐衍生资产，不得回退使用基础人物。",
+};
+
+pub(crate) fn required_gates(agent_key: &str) -> &'static [SkillRule] {
+    match agent_key {
+        "productionAgent:storyboardTableAgent" => &[STORYBOARD_PLANNING_GATE, ROLE_BINDING_GATE],
+        "productionAgent:directorPlanAgent" => &[DIRECTOR_PLAN_FORMAT_GATE],
+        "productionAgent:storyboardPanelAgent" => &[ROLE_BINDING_GATE],
+        "productionAgent:storyboardGenAgent" => &[STORYBOARD_GENERATION_GATE],
+        _ => &[],
+    }
+}
+
+/// Write mode of the storyboard panel, decided by the server from the
+/// project's image model.
+#[derive(Clone, Copy)]
+pub(crate) enum PanelMode {
+    Text,
+    Seedream,
+    Nanobanana,
+    FirstFrame,
+}
+
+impl PanelMode {
+    /// The mode of a run, from the validation the dispatch prepared for the
+    /// project's image model. Only the panel agent has one: by then the
+    /// dispatch has verified the storyboard table.
+    fn from_validation<T>(
+        validation: Option<&(bool, crate::toonflow_storyboard_panel_validation::PromptFormat, T)>,
+    ) -> Option<Self> {
+        Some(match validation? {
+            (false, _, _) => PanelMode::Text,
+            (true, crate::toonflow_storyboard_panel_validation::PromptFormat::Seedream, _) => {
+                PanelMode::Seedream
+            }
+            (
+                true,
+                crate::toonflow_storyboard_panel_validation::PromptFormat::Nanobanana,
+                _,
+            ) => PanelMode::Nanobanana,
+            (true, _, _) => PanelMode::FirstFrame,
+        })
+    }
+
+    /// The decision alone, for a skill that carries the per-mode instructions.
+    fn decision(self) -> &'static str {
+        match self {
+            PanelMode::Text => "\n\n## 本次写入路由（服务端已确定）\n必须执行“纯文本多参模式”：以分镜表片段为写入单位，prompt 传 null，shouldGenerateImage 传 false。禁止自行切换模式。",
+            PanelMode::Seedream => "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”与 Seedream 模式A：分镜表每一行独立写入，shouldGenerateImage 传 true。禁止自行切换模式。",
+            PanelMode::Nanobanana => "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”与 Nanobanana 模式B：分镜表每一行独立写入，shouldGenerateImage 传 true。禁止自行切换模式。",
+            PanelMode::FirstFrame => "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”：分镜表每一行独立写入，shouldGenerateImage 传 true。禁止自行切换模式。",
+        }
+    }
+
+    /// The full built-in instructions, for a skill without the routing section.
+    fn full(self) -> &'static str {
+        match self {
+            PanelMode::Text => "\n\n## 本次写入路由（服务端已确定）\n必须执行“纯文本多参模式”：以分镜表片段为写入单位，prompt 传 null，shouldGenerateImage 传 false。禁止自行切换模式。",
+            PanelMode::Seedream => "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”与 Seedream 模式A：分镜表每一行独立写入；prompt 使用中文【画面】【风格】结构，按关联资产顺序声明 @图N，并在【画面】正文用 @图N 替换对应资产名称。每个角色 @图N 都必须作为主语单独写出其基础姿态、承托物、位置和朝向；“@图2 盯着 @图1”不能代替 @图1 自身的姿态描述。相邻镜头没有明确起身/坐下等变化时，必须把上一镜姿态逐字展开到本镜；人物参考图仅锁定身份和服装，禁止继承其站立设定姿态。prompt 只写可视画面，禁止写入台词、对白、音效或要求画面内字幕；shouldGenerateImage 传 true。禁止输出 JSON，禁止自行切换模式。",
+            PanelMode::Nanobanana => "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”与 Nanobanana 模式B：分镜表每一行独立写入；prompt 使用包含 character_reference、continuity_rules、shot、negative 的英文 JSON 结构，每个角色 @图N 必须在参考声明及 shot 正文中出现，并在自己的 shot 状态中明确 base pose、support surface、position 和 facing；作为另一角色 gaze target 不算自身状态。没有明确姿态转换时逐镜继承并展开上一镜姿态；人物参考图只锁定身份和服装，不继承站姿。shouldGenerateImage 传 true。禁止自行切换模式。",
+            PanelMode::FirstFrame => "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”：分镜表每一行独立写入，生成忠实的静态首帧 prompt，按关联资产顺序建立 @图N 绑定；每个角色 @图N 都必须独立写明基础姿态和承托物，并逐镜展开未发生变化的上一镜姿态，不能只作为其他角色动作的宾语出现。人物参考图只锁定身份和服装，不继承站姿。shouldGenerateImage 传 true。禁止自行切换模式。",
+        }
+    }
+}
+
+/// System prompt of a production sub-agent: its skill, the role line, the
+/// panel write mode when the server decided one, and any gate the stored skill
+/// still lacks. A skill that carries its `<!-- toonflow-rules:… -->` marker is
+/// the single source of that gate; the built-in text is appended only while
+/// the marker is missing, which keeps an older or customised skill behaving as
+/// before. The write mode is a server decision and is always stated.
+pub(crate) fn sub_agent_system(
+    skill: &str,
+    agent_key: &str,
+    label: &str,
+    panel_mode: Option<PanelMode>,
+) -> String {
+    let mut gates = String::new();
+    if agent_key == "productionAgent:storyboardPanelAgent" {
+        if let Some(mode) = panel_mode {
+            gates.push_str(&panel_routing_note(mode, skill.contains(PANEL_ROUTING_MARKER)));
+        }
+    }
+    gates.push_str(&toonflow_agent_runtime::missing_rules(
+        skill,
+        required_gates(agent_key),
+    ));
+    format!(
+        "{skill}\n\n你是 Toonflow 的{label}子 Agent。严格完成委派任务并实际调用要求的工具，不得只用文字声称完成。{gates}"
+    )
+}
+
+fn panel_routing_note(mode: PanelMode, skill_carries_routing: bool) -> String {
+    if skill_carries_routing {
+        mode.decision()
+    } else {
+        mode.full()
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod gate_rule_tests {
+    use super::{
+        PANEL_ROUTING_MARKER, PanelMode, ROLE_BINDING_MARKER, STORYBOARD_PLANNING_MARKER,
+        panel_routing_note, required_gates,
+    };
+    use crate::toonflow_agent_runtime::missing_rules;
+
+    #[test]
+    fn an_older_skill_keeps_every_built_in_gate() {
+        for (agent, gates) in [
+            ("productionAgent:storyboardTableAgent", 2),
+            ("productionAgent:directorPlanAgent", 1),
+            ("productionAgent:storyboardPanelAgent", 1),
+            ("productionAgent:storyboardGenAgent", 1),
+        ] {
+            let appended = missing_rules("# 自定义技能", required_gates(agent));
+            let sections = appended.matches("\n\n## ").count();
+            assert_eq!(sections, gates, "{agent}");
+        }
+        for agent in [
+            "productionAgent:deriveAssetsAgent",
+            "productionAgent:generateAssetsAgent",
+            "productionAgent:imageEditAgent",
+            "productionAgent:supervisionAgent",
+        ] {
+            assert!(required_gates(agent).is_empty(), "{agent}");
+        }
+    }
+
+    #[test]
+    fn an_edited_skill_only_gets_the_routing_decision() {
+        let table = format!(
+            "## 我的分镜流程\n{STORYBOARD_PLANNING_MARKER}\n{ROLE_BINDING_MARKER}"
+        );
+        assert_eq!(
+            missing_rules(&table, required_gates("productionAgent:storyboardTableAgent")),
+            ""
+        );
+        // One marker removed: only that gate comes back.
+        let partial = format!("## 我的分镜流程\n{STORYBOARD_PLANNING_MARKER}");
+        let appended =
+            missing_rules(&partial, required_gates("productionAgent:storyboardTableAgent"));
+        assert_eq!(appended.matches("\n\n## ").count(), 1);
+        assert!(appended.contains("基础人物只是衍生关系的母资产"));
+
+        for mode in [
+            PanelMode::Text,
+            PanelMode::Seedream,
+            PanelMode::Nanobanana,
+            PanelMode::FirstFrame,
+        ] {
+            let decision = panel_routing_note(mode, true);
+            assert!(decision.contains("本次写入路由（服务端已确定）"));
+            assert!(decision.contains("禁止自行切换模式"));
+            // Per-mode instructions belong to the skill.
+            assert!(!decision.contains("承托物"), "{decision:?}");
+        }
+        let legacy = panel_routing_note(PanelMode::Seedream, false);
+        assert!(legacy.contains("【画面】【风格】"));
+        assert!(legacy.contains("承托物"));
+        assert!(!panel_routing_note(PanelMode::FirstFrame, false).contains("模式A"));
+        assert!(PANEL_ROUTING_MARKER.starts_with("<!-- toonflow-rules:"));
+    }
+}
+
 #[cfg(test)]
 mod memory_tool_tests {
     use super::{
@@ -90,6 +322,23 @@ mod memory_tool_tests {
             ]
         );
         assert!(super::parse_script_items("没有剧本标签").is_empty());
+    }
+
+    #[test]
+    fn checkpointed_episodes_are_sanitized_and_ordered_by_episode() {
+        let data = serde_json::json!({
+            "storySkeleton": "骨架",
+            "scriptEpisodes": {"第10集": "预览：说明\n正文十", "第2集": "正文二", "坏条目": 7}
+        });
+        assert_eq!(
+            super::checkpointed_episodes(Some(&data)),
+            vec![
+                ("第2集".to_string(), "正文二".to_string()),
+                ("第10集".to_string(), "正文十".to_string())
+            ]
+        );
+        assert!(super::checkpointed_episodes(Some(&serde_json::json!({"storySkeleton": "骨架"}))).is_empty());
+        assert!(super::checkpointed_episodes(None).is_empty());
     }
 
     #[tokio::test]
@@ -492,6 +741,7 @@ pub(crate) async fn execute_inner(
             "path":path, "content":content,
             "sha256":crate::toonflow_prompt_trace::sha256(&content),
             "agentKey":skill_agent_key, "projectId":request.project_id,
+            "pipelineNote":toonflow_agent_runtime::manual_pipeline_note(path),
         }));
     }
     match (request.agent_type.as_str(), request.tool_name.as_str()) {
@@ -523,11 +773,6 @@ pub(crate) async fn execute_inner(
             } else {
                 request.isolation_key.clone()
             };
-            let judge_key = if request.agent_type == "scriptAgent" {
-                "scriptAgent:decisionAgent"
-            } else {
-                "productionAgent:decisionAgent"
-            };
             let limit =
                 toonflow_agent_runtime::setting_usize(&state.pool, "deepRetrieveSummaryLimit", 5)
                     .await;
@@ -536,7 +781,7 @@ pub(crate) async fn execute_inner(
                 &request.agent_type,
                 &isolation_key,
                 keyword,
-                judge_key,
+                request.project_id,
                 limit,
             )
             .await
@@ -609,12 +854,23 @@ pub(crate) async fn execute_inner(
             let scripts = request
                 .arguments
                 .get("scripts")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AppError::bad_request("缺少 scripts"))?;
-            if scripts.is_empty() {
-                return Err(AppError::bad_request("剧本列表不能为空"));
-            }
-            let normalized = normalize_script_items(scripts)?;
+                .and_then(Value::as_array);
+            let normalized = match scripts {
+                Some(scripts) if !scripts.is_empty() => normalize_script_items(scripts)?,
+                // Without a list the server persists the episodes the script
+                // sub-agent already checkpointed, so the decision agent never
+                // has to echo script bodies back through a tool call.
+                _ => {
+                    let pending =
+                        pending_script_episodes(&state.pool, request.project_id).await?;
+                    if pending.is_empty() {
+                        return Err(AppError::bad_request(
+                            "没有待保存的剧本：请先调用 run_sub_agent_script 生成剧本",
+                        ));
+                    }
+                    pending
+                }
+            };
             let mut tx = state
                 .pool
                 .begin()
@@ -767,10 +1023,31 @@ pub(crate) async fn execute_inner(
                 .as_ref()
                 .map(Value::to_string)
                 .unwrap_or_else(|| "（当前工作区为空）".to_string());
+            let quality_stage = matches!(
+                agent_key,
+                "scriptAgent:storySkeletonAgent"
+                    | "scriptAgent:adaptationStrategyAgent"
+                    | "scriptAgent:supervisionAgent"
+            );
+            // The read-evidence gate below bounces any final answer written
+            // without reading source text, so the requirement is stated up front.
+            let evidence_rule = if quality_stage {
+                "\n\n## 原文读取硬性要求\n提交最终输出前，必须至少成功调用一次 get_novel_text 读取与本次任务相关的原文章节；事件表不能替代原文，读取失败不得伪造核实结果，未读取原文的输出不会被保存。"
+            } else {
+                ""
+            };
+            // The review policy is the editable `scriptSourcePolicy` prompt
+            // row; the built-in text is what the read-evidence gate enforces.
+            let policy = crate::toonflow_prompt_store::load(
+                &state.pool,
+                "scriptSourcePolicy",
+                crate::toonflow_script_quality::POLICY,
+            )
+            .await;
             let full_system = format!(
-                "{system}\n\n## 当前项目\n{project_hint}\n\n## 服务端预载的最新剧本工作区\n{workspace_context}\n\n你是 Toonflow 的{label}子 Agent。需要核实原著时使用读取工具；完成后直接输出一次最终 XML，不要先输出草稿。{supervision_scope}"
+                "{system}\n\n## 当前项目\n{project_hint}\n\n## 服务端预载的最新剧本工作区\n{workspace_context}\n\n你是 Toonflow 的{label}子 Agent。需要核实原著时使用读取工具；完成后直接输出一次最终 XML，不要先输出草稿。{supervision_scope}{evidence_rule}"
             ) + &format_instruction
-                + crate::toonflow_script_quality::POLICY;
+                + &policy;
             let has_novel: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM toonflow.novels WHERE project_id=$1)",
             )
@@ -778,12 +1055,6 @@ pub(crate) async fn execute_inner(
             .fetch_one(&state.pool)
             .await
             .map_err(|_| AppError::internal("failed to inspect source availability"))?;
-            let quality_stage = matches!(
-                agent_key,
-                "scriptAgent:storySkeletonAgent"
-                    | "scriptAgent:adaptationStrategyAgent"
-                    | "scriptAgent:supervisionAgent"
-            );
             let mut evidence = crate::toonflow_script_quality::ReadEvidence {
                 workspace: true,
                 ..Default::default()
@@ -938,6 +1209,7 @@ pub(crate) async fn execute_inner(
                 &request.isolation_key,
                 &memory_role,
                 &toonflow_agent_runtime::strip_xml_tags(&output),
+                request.project_id,
             )
             .await?;
 
@@ -960,11 +1232,18 @@ pub(crate) async fn execute_inner(
                 });
                 sqlx::query("INSERT INTO toonflow.agent_work_data(project_id,episodes_id,key,data,create_time,update_time)VALUES($1,NULL,'scriptAgent',$2,$3,$3) ON CONFLICT(project_id,key) WHERE episodes_id IS NULL DO UPDATE SET data=excluded.data,update_time=excluded.update_time").bind(request.project_id).bind(data).bind(now_ms()).execute(&state.pool).await.map_err(|_|AppError::internal("failed to save sub agent result"))?;
             }
+            // save_scripts only accepts a bare <scriptItem> body; hand the
+            // decision agent ready-to-save items instead of the full reply.
+            let mut script_items: Vec<Value> = Vec::new();
             if agent_key == "scriptAgent:scriptAgent" {
                 // 按集断点保存：剧本子 Agent 每完成一集立即落入工作区缓存。
                 // 运行中断后，决策 Agent 直接复用已完成集数续写剩余部分，
                 // save_scripts 落库成功后缓存清空。
                 let episodes = parse_script_items(&output);
+                script_items = episodes
+                    .iter()
+                    .map(|(name, content)| json!({"name": name, "content": content}))
+                    .collect();
                 if !episodes.is_empty() {
                     let mut data:Value=sqlx::query_scalar("SELECT data FROM toonflow.agent_work_data WHERE project_id=$1 AND episodes_id IS NULL AND key='scriptAgent'").bind(request.project_id).fetch_optional(&state.pool).await.map_err(|_|AppError::internal("failed to load script workspace"))?.unwrap_or_else(||json!({"storySkeleton":"","adaptationStrategy":""}));
                     if let Some(store) = data.as_object_mut() {
@@ -979,7 +1258,7 @@ pub(crate) async fn execute_inner(
                     sqlx::query("INSERT INTO toonflow.agent_work_data(project_id,episodes_id,key,data,create_time,update_time)VALUES($1,NULL,'scriptAgent',$2,$3,$3) ON CONFLICT(project_id,key) WHERE episodes_id IS NULL DO UPDATE SET data=excluded.data,update_time=excluded.update_time").bind(request.project_id).bind(data).bind(now_ms()).execute(&state.pool).await.map_err(|_|AppError::internal("failed to save script episode checkpoints"))?;
                 }
             }
-            Ok(json!({"agent":agent_key,"content":output,
+            Ok(json!({"agent":agent_key,"content":output,"scriptItems":script_items,
                 "evidence":{"sourceChaptersRead":evidence.chapters,"workspaceRead":evidence.workspace,"singlePassQualityPolicy":quality_stage}}))
         }
         ("productionAgent", "get_flowData") => {
@@ -1269,7 +1548,7 @@ pub(crate) async fn execute_inner(
                     ],
                 ),
                 "run_sub_agent_image_edit" => (
-                    "productionAgent:storyboardGenAgent",
+                    "productionAgent:imageEditAgent",
                     "图片编辑规划",
                     None,
                     &["get_flowData", "use_skill", "read_skill_file"],
@@ -1451,58 +1730,14 @@ pub(crate) async fn execute_inner(
             let project_hint =
                 toonflow_agents::production_context(state, request.project_id, request.script_id)
                     .await?;
-            let generation_gate = if agent_key == "productionAgent:storyboardTableAgent" {
-                "\n\n## Toonflow 分镜规划强制执行顺序（不得跳步）\n1. 首轮只调用 get_flowData，依次读取 script、assets、scriptPlan；三项必须全部实际读取，禁止依靠记忆补写。\n2. 先在回复中输出简短的逐场结构化草案：逐条台词按4字/秒估时、划分不超过15秒的片段、写明相邻片段的桥梁元素、标出长台词拆镜点并核对全员视觉落点。\n3. 草案完成后保存完整 storyboardTable；标签内部必须是技能模板规定的 Markdown，禁止 JSON、XML 子标签和代码围栏。\n4. 每一行镜头必须能直接生成一张构图明确的静态关键帧：只允许一个时间点、一个机位、一个连续动作状态。禁止蒙太奇、快切、多景别、定格画面、用箭头串联多个动作或在同一行跨时间。\n5. 逐场维护“在场角色状态”：跨片段持续记录每个人物的入场、位置、基础姿态、承托物、朝向、持有物和离场。相邻镜头仍在同一空间且没有明确离场、转场、特写、反打或画外依据时，上一镜在场人物必须继续写入画面描述并绑定对应衍生资产；不得因本镜没有台词或主动作而让人物凭空消失。\n6. 画面描述必须逐镜展开本镜所有出镜人物的姓名、基础姿态、承托物、位置、朝向及相互空间关系；禁止用“同前”“保持原姿势”或上下文隐含替代。即使某人没有主动作，只要同框也必须明确描述，例如病床对话每一镜都要写患者仰躺在病床上、陪伴者坐在床边。只有明确写出坐起、下床、起身、站起等可见动作时才能改变既有姿态。\n7. 画面描述、运镜、音效不得出现光影色调词；画面描述不得重复服装、发型、五官、肤色等资产固有外观。\n8. 每镜含台词最低时长按：台词字数÷4 + 每处标点停顿0.4秒 + 1秒安全余量，最终向上取整；台词必须与剧本逐字一致。\n9. 只有本镜实际出现在画面中的人物、场景和物件才能绑定；每个已绑定资产都必须在该镜画面描述中明确出现，禁止把片段级资产整组复制到每一镜。\n10. 人物在当前场次存在 scenes 匹配的衍生形象时，必须引用该衍生资产的名称和ID，禁止继续引用基础人物。输出前逐镜自检，任一项不满足不得输出。"
-            } else {
-                ""
-            };
-            let document_format_gate = if agent_key == "productionAgent:directorPlanAgent" {
-                "\n\n## 输出格式强制要求\n<scriptPlan> 标签内部必须直接使用技能模板规定的 Markdown 表格、标题和列表。严禁输出 ```xml 代码围栏，严禁使用 <sceneSummaryTable>、<sceneNotes>、<scene>、<note> 等 XML 子标签，也不得把正文包装成 JSON 对象。"
-            } else {
-                ""
-            };
-            let storyboard_panel_mode_gate = if agent_key == "productionAgent:storyboardPanelAgent"
-            {
-                if storyboard_panel_validation
-                    .as_ref()
-                    .is_some_and(|(first_frame, _, _)| !first_frame)
-                {
-                    "\n\n## 本次写入路由（服务端已确定）\n必须执行“纯文本多参模式”：以分镜表片段为写入单位，prompt 传 null，shouldGenerateImage 传 false。禁止自行切换模式。"
-                } else {
-                    match storyboard_panel_validation.as_ref().map(|value| value.1) {
-                        Some(
-                            crate::toonflow_storyboard_panel_validation::PromptFormat::Seedream,
-                        ) => {
-                            "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”与 Seedream 模式A：分镜表每一行独立写入；prompt 使用中文【画面】【风格】结构，按关联资产顺序声明 @图N，并在【画面】正文用 @图N 替换对应资产名称。每个角色 @图N 都必须作为主语单独写出其基础姿态、承托物、位置和朝向；“@图2 盯着 @图1”不能代替 @图1 自身的姿态描述。相邻镜头没有明确起身/坐下等变化时，必须把上一镜姿态逐字展开到本镜；人物参考图仅锁定身份和服装，禁止继承其站立设定姿态。prompt 只写可视画面，禁止写入台词、对白、音效或要求画面内字幕；shouldGenerateImage 传 true。禁止输出 JSON，禁止自行切换模式。"
-                        }
-                        Some(
-                            crate::toonflow_storyboard_panel_validation::PromptFormat::Nanobanana,
-                        ) => {
-                            "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”与 Nanobanana 模式B：分镜表每一行独立写入；prompt 使用包含 character_reference、continuity_rules、shot、negative 的英文 JSON 结构，每个角色 @图N 必须在参考声明及 shot 正文中出现，并在自己的 shot 状态中明确 base pose、support surface、position 和 facing；作为另一角色 gaze target 不算自身状态。没有明确姿态转换时逐镜继承并展开上一镜姿态；人物参考图只锁定身份和服装，不继承站姿。shouldGenerateImage 传 true。禁止自行切换模式。"
-                        }
-                        _ => {
-                            "\n\n## 本次写入路由（服务端已确定）\n必须执行“首位帧模式”：分镜表每一行独立写入，生成忠实的静态首帧 prompt，按关联资产顺序建立 @图N 绑定；每个角色 @图N 都必须独立写明基础姿态和承托物，并逐镜展开未发生变化的上一镜姿态，不能只作为其他角色动作的宾语出现。人物参考图只锁定身份和服装，不继承站姿。shouldGenerateImage 传 true。禁止自行切换模式。"
-                        }
-                    }
-                }
-            } else {
-                ""
-            };
-            let storyboard_generation_gate = if agent_key == "productionAgent:storyboardGenAgent" {
-                "\n\n## 分镜图生成强制流程\n1. 必须先调用 get_flowData 读取 storyboard 的最新分镜、状态、失败原因和资产绑定。\n2. 如果失败原因是已绑定 @图N 未描述或角色 @图N 缺少自身姿态，必须逐条核对本镜真实可见对象及上一镜角色状态，调用 update_storyboard 同时修正 prompt、videoDesc 和 associateAssetsIds。每个出镜角色必须作为主语写出基础姿态与承托物；“另一人物盯着 @图N”不能代替该角色自身描述。不可把本镜不出镜的人物强行写进提示词。\n3. 修复后才能调用 generate_storyboard；只提交委派范围或用户明确选中的 ID，禁止自动扩大为全部分镜。\n4. concurrentCount 默认使用 2，避免图片模型限流。"
-            } else {
-                ""
-            };
-            let role_binding_gate = if matches!(
-                agent_key,
-                "productionAgent:storyboardTableAgent" | "productionAgent:storyboardPanelAgent"
-            ) {
-                "\n\n## 人物资产硬性规则\n基础人物只是衍生关系的母资产，一律禁止写入分镜引用。画面中只要出现人物，必须按当前场次的 scenes 匹配并引用对应衍生人物的名称和 ID。如果没有匹配的衍生形象，必须停止写入并先补齐衍生资产，不得回退使用基础人物。"
-            } else {
-                ""
-            };
             let sub_system = format!(
-                "{system}\n\n你是 Toonflow 的{label}子 Agent。严格完成委派任务并实际调用要求的工具，不得只用文字声称完成。{generation_gate}{document_format_gate}{storyboard_panel_mode_gate}{storyboard_generation_gate}{role_binding_gate}\n\n{project_hint}"
+                "{}\n\n{project_hint}",
+                sub_agent_system(
+                    &system,
+                    agent_key,
+                    label,
+                    PanelMode::from_validation(storyboard_panel_validation.as_ref()),
+                )
             );
             let scoped_run = Box::pin(toonflow_agents::run_scoped_production_agent_with_emitter(
                 state,
@@ -1724,7 +1959,8 @@ pub(crate) async fn execute_inner(
                 )
                 .await
                 .map_err(|_| AppError::internal("failed to load storyboard validation assets"))?;
-                let names = crate::toonflow_storyboard_table_validation::asset_names(&assets);
+                let known =
+                    crate::toonflow_storyboard_table_validation::known_assets(&assets);
                 for repair_round in 0..=2 {
                     let stored: Option<Value> = sqlx::query_scalar(
                         "SELECT data->'storyboardTable' FROM toonflow.agent_work_data WHERE project_id=$1 AND episodes_id=$2 AND key='productionAgent'",
@@ -1748,8 +1984,11 @@ pub(crate) async fn execute_inner(
                                 "分镜表 Agent 既未保存 storyboardTable，也未输出完整标签",
                             )
                         })?;
-                    let issues =
-                        crate::toonflow_storyboard_table_validation::validate(&content, &names);
+                    let issues = crate::toonflow_storyboard_table_validation::validate_with_derived(
+                        &content,
+                        &known.names,
+                        &known.derived_by_base,
+                    );
                     if issues.is_empty() {
                         break;
                     }
@@ -1805,6 +2044,7 @@ pub(crate) async fn execute_inner(
                 &request.isolation_key,
                 &memory_role,
                 &toonflow_agent_runtime::strip_xml_tags(&output),
+                request.project_id,
             )
             .await?;
             if agent_key == "productionAgent:storyboardTableAgent" {
@@ -1834,6 +2074,7 @@ pub(crate) async fn execute_inner(
                     &request.isolation_key,
                     "assistant:supervision",
                     &toonflow_agent_runtime::strip_xml_tags(&audit),
+                    request.project_id,
                 )
                 .await?;
                 let reviewed_content = format!(

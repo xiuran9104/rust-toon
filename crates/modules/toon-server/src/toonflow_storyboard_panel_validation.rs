@@ -20,7 +20,7 @@ pub struct ExpectedShot {
     pub shot_size: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ActualPanelItem {
     pub prompt: String,
     pub video_desc: String,
@@ -333,7 +333,7 @@ pub fn validate(
                     ));
                 }
                 for anchor in spatial_anchors(&shot.visual) {
-                    if !actual.prompt.contains(anchor) {
+                    if !anchor_present(&actual.prompt, anchor) {
                         issues.push(format!("第{position}条 prompt 遗漏位置/朝向锚点“{anchor}”"));
                     }
                 }
@@ -406,7 +406,7 @@ fn validate_role_continuity(
         }
         if let Some(anchors) = continuity.get(asset_id) {
             for anchor in anchors {
-                if !prompt.contains(anchor) {
+                if !anchor_present(prompt, anchor) {
                     issues.push(format!(
                         "第{position}条角色{marker}未继承同场位置/朝向“{anchor}”"
                     ));
@@ -518,32 +518,48 @@ fn shot_size_matches(prompt: &str, shot_size: &str) -> bool {
         .any(|alternative| lower.contains(&alternative.to_ascii_lowercase()))
 }
 
+/// Position and facing terms of a storyboard visual, each with the English
+/// forms a Nanobanana JSON prompt uses for it.
+const SPATIAL_ANCHORS: &[(&str, &[&str])] = &[
+    ("左前", &["front left", "left front", "front-left", "left foreground"]),
+    ("中前", &["front center", "front centre", "center front", "center foreground"]),
+    ("右前", &["front right", "right front", "front-right", "right foreground"]),
+    ("左中", &["middle left", "mid-left", "left middle", "center left", "centre left"]),
+    ("中中", &["center", "centre", "central"]),
+    ("右中", &["middle right", "mid-right", "right middle", "center right", "centre right"]),
+    ("左后", &["rear left", "back left", "left rear", "left back", "rear-left", "left background"]),
+    ("中后", &["rear center", "back center", "rear centre", "center back", "center background"]),
+    ("右后", &["rear right", "back right", "right rear", "right back", "rear-right", "right background"]),
+    ("朝左", &["facing left", "faces left", "face left", "toward the left", "towards the left"]),
+    ("朝右", &["facing right", "faces right", "face right", "toward the right", "towards the right"]),
+    ("面向左", &["facing left", "faces left", "face left", "toward the left", "towards the left"]),
+    ("面向右", &["facing right", "faces right", "face right", "toward the right", "towards the right"]),
+    ("背对", &["back to", "backs to", "facing away", "rear view"]),
+    ("正对", &["facing directly", "directly facing", "facing the camera", "facing forward", "front view"]),
+    ("侧对", &["in profile", "profile view", "side view", "sideways", "from the side"]),
+    ("前景", &["foreground"]),
+    ("中景", &["midground", "middle ground", "medium shot"]),
+    ("后景", &["background"]),
+];
+
 fn spatial_anchors(visual: &str) -> impl Iterator<Item = &'static str> {
-    const ANCHORS: &[&str] = &[
-        "左前",
-        "中前",
-        "右前",
-        "左中",
-        "中中",
-        "右中",
-        "左后",
-        "中后",
-        "右后",
-        "朝左",
-        "朝右",
-        "面向左",
-        "面向右",
-        "背对",
-        "正对",
-        "侧对",
-        "前景",
-        "中景",
-        "后景",
-    ];
-    ANCHORS
+    SPATIAL_ANCHORS
         .iter()
-        .copied()
+        .map(|(anchor, _)| *anchor)
         .filter(move |anchor| visual.contains(anchor))
+}
+
+fn anchor_present(prompt: &str, anchor: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    prompt.contains(anchor)
+        || SPATIAL_ANCHORS
+            .iter()
+            .find(|(term, _)| *term == anchor)
+            .is_some_and(|(_, english)| {
+                english
+                    .iter()
+                    .any(|term| lower.contains(&term.to_ascii_lowercase()))
+            })
 }
 
 #[cfg(test)]
@@ -787,5 +803,63 @@ mod tests {
             &[11_i64].into_iter().collect(),
         );
         assert!(issues.iter().any(|issue| issue.contains("未继承")));
+    }
+
+    #[test]
+    fn english_json_prompts_carry_position_and_facing_terms() {
+        let table = r#"
+## 场1：客厅 ｜ 参演角色：甲
+### 片段一（约8s）
+**引用资产名称**：[甲便装]
+**引用资产ID**：[11]
+| 序号 | 画面描述 | 时长 | 景别 | 运镜 | 台词 | 音效 |
+|---|---|---|---|---|---|---|
+| 1 | 甲站在左前，面向右。 | 4 | 中景 | 固定 |  |  |
+| 2 | 甲抬起手。 | 4 | 中景 | 固定 |  |  |
+"#;
+        let aliases = HashMap::from([(11, vec!["甲".to_string()])]);
+        let expected = expected_items_with_aliases(table, true, &aliases);
+        let json = |action: &str| {
+            r#"{"character_reference":[{"image":1,"ref":"@图1"}],"continuity_rules":[],"shot":{"characters_and_action":"@图1 ACTION, medium shot"},"negative":"none"}"#
+                .replace("ACTION", action)
+        };
+        let item = |prompt: String, video_desc: &str, track: &str| ActualPanelItem {
+            prompt,
+            video_desc: video_desc.into(),
+            track: track.into(),
+            duration: 4.0,
+            should_generate_image: true,
+            asset_ids: vec![11],
+        };
+        let roles = [11_i64].into_iter().collect();
+        let carried = vec![
+            item(
+                json("standing at the front left, facing right"),
+                "甲站在左前，面向右。",
+                "1",
+            ),
+            item(
+                json("standing at the front left, facing right, raising a hand"),
+                "甲抬起手。",
+                "2",
+            ),
+        ];
+        let issues = validate(&expected, &carried, true, PromptFormat::Nanobanana, &roles);
+        assert!(issues.is_empty(), "{issues:?}");
+
+        // The same prompt without the position and facing terms is rejected.
+        let mut dropped = carried.clone();
+        dropped[0].prompt = json("standing");
+        let issues = validate(&expected, &dropped, true, PromptFormat::Nanobanana, &roles);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("遗漏位置/朝向锚点“左前”"))
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("遗漏位置/朝向锚点“面向右”"))
+        );
     }
 }

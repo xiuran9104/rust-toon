@@ -299,11 +299,13 @@ pub async fn generate_flow_image(
     let references = normalize_image_references(reference_paths)
         .await
         .map_err(AppError::bad_request)?;
+    let image_rules = crate::toonflow_asset_prompt::ImageRules::load(&state.pool).await;
     let prompt = toonflow_image_edit_prompt::build(
         toonflow_image_edit_prompt::ImageEditTarget::parse(&req.target_type),
         &req.prompt,
         ratio,
         references.len(),
+        &image_rules,
     );
     let prompt = scene_plan
         .as_ref()
@@ -553,7 +555,10 @@ async fn generate_storyboard_job(
         }
     };
     let generation_prompt = reference_plan.apply_to_prompt(
-        crate::toonflow_asset_prompt::storyboard_generation_prompt(&job.prompt),
+        crate::toonflow_asset_prompt::storyboard_generation_prompt(
+            &job.prompt,
+            &crate::toonflow_asset_prompt::ImageRules::load(&pool).await,
+        ),
     );
     // P1 视觉质检：与资产图片同构的闭环（初始 + 最多 2 次定向重试，
     // 仍失败保留最后一版）。质检不可用时不阻断生成。

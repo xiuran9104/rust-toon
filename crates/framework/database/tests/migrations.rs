@@ -20,6 +20,25 @@ async fn scene_state_revisions(pool: &sqlx::PgPool, ids: [i64; 4]) -> [i32; 4] {
     [revisions.0, revisions.1, revisions.2, revisions.3]
 }
 
+/// Fingerprints of the editable skill and prompt rows, for rerun checks.
+async fn editable_content_state(pool: &sqlx::PgPool) -> (String, String) {
+    let skills: String = sqlx::query_scalar(
+        "SELECT md5(string_agg(path||content||coalesce(update_time::text,''), '|' ORDER BY path))
+         FROM toonflow.skill_list",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("fingerprint skills");
+    let prompts: String = sqlx::query_scalar(
+        "SELECT md5(string_agg(source_key||data||coalesce(use_data,''), '|' ORDER BY source_key))
+         FROM toonflow.prompts WHERE source_key IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("fingerprint prompts");
+    (skills, prompts)
+}
+
 #[tokio::test]
 #[ignore = "run with script/test-database-migrations.sh"]
 async fn applies_all_migrations_to_empty_postgres() {
@@ -33,7 +52,7 @@ async fn applies_all_migrations_to_empty_postgres() {
         .fetch_one(&pool)
         .await
         .expect("read migration history");
-    assert_eq!(applied, 34);
+    assert_eq!(applied, 37);
 
     sqlx::raw_sql(include_str!(
         "../../../../sql/postgresql/0022_video_export_timeline.sql"
@@ -837,6 +856,419 @@ async fn applies_all_migrations_to_empty_postgres() {
         assert!(content.contains("sceneStateParentKey"));
         assert!(content.contains("sceneStateDescription"));
     }
+
+    // 0035 aligns the agent skills and business prompts with the Rust runtime.
+    // A rerun only touches rows still carrying the baseline text, so it must be
+    // a no-op here and must leave the scene-consistency contracts above intact.
+    let skill_content = |path: &'static str| {
+        sqlx::query_scalar::<_, String>("SELECT content FROM toonflow.skill_list WHERE path=$1")
+            .bind(path)
+    };
+    let production_decision_md5: String = sqlx::query_scalar(
+        "SELECT md5(content) FROM toonflow.skill_list WHERE path='production_agent_decision.md'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect production decision skill fingerprint");
+    sqlx::raw_sql(include_str!(
+        "../../../../sql/postgresql/0035_align_agent_prompts.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("agent prompt alignment migration is idempotent");
+    let production_decision_md5_after: String = sqlx::query_scalar(
+        "SELECT md5(content) FROM toonflow.skill_list WHERE path='production_agent_decision.md'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect production decision skill fingerprint after rerun");
+    assert_eq!(production_decision_md5, production_decision_md5_after);
+
+    // One production order everywhere: the director plan may run first and
+    // paid derivative images only block the steps that consume them.
+    let decision = skill_content("production_agent_decision.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect production decision skill");
+    assert!(decision.contains("阶段1 导演规划 → 阶段2 人物造型衍生分析"));
+    assert!(decision.contains("run_sub_agent_image_edit"));
+    assert!(!decision.contains("当前项目教学版生产顺序"));
+    assert!(!decision.contains("衍生图片强制完成门禁"));
+    let generate_assets = skill_content("production_execution_generate_assets.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect derivative generation skill");
+    assert!(!generate_assets.contains("不得在存在无衍生人物时进入导演规划"));
+    assert!(generate_assets.contains("不得在存在无衍生人物时进入分镜表"));
+
+    // The image-edit planner no longer borrows the storyboard-image agent's
+    // identity, which lacks a skill, a model binding and the right gates.
+    let image_edit_skill: (String, i32) = sqlx::query_as(
+        "SELECT content,state FROM toonflow.skill_list WHERE path='production_execution_image_edit.md'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect image edit skill");
+    assert_eq!(image_edit_skill.1, 1);
+    assert!(!image_edit_skill.0.trim().is_empty());
+    let image_edit_agent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM toonflow.skill_attributions
+           WHERE skill_path='production_execution_image_edit.md'
+             AND agent_key='productionAgent:imageEditAgent')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect image edit skill attribution");
+    assert!(image_edit_agent);
+    let image_edit_deployment: Option<(Option<i64>, bool)> = sqlx::query_as(
+        "SELECT model_config_id,disabled FROM toonflow.agent_deployments
+         WHERE key='productionAgent:imageEditAgent' AND model_type='chat'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("inspect image edit agent deployment");
+    assert_eq!(image_edit_deployment, Some((None, false)));
+
+    // Skills and prompts must not teach phantom tools or a superseded output
+    // contract.
+    for path in [
+        "script_agent_decision.md",
+        "script_agent_supervision.md",
+        "script_execution_skeleton.md",
+        "script_execution_adaptation.md",
+        "script_execution_script.md",
+        "production_execution_storyboard_gen.md",
+        "production_execution_storyboard_panel.md",
+    ] {
+        let content = skill_content(path)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect {path}: {error}"));
+        for phantom in [
+            "insert_script_to_sqlite",
+            "set_planData_storySkeleton",
+            "set_planData_adaptationStrategy",
+            "generate_storyboard_images",
+        ] {
+            assert!(!content.contains(phantom), "{path} still names {phantom}");
+        }
+    }
+    let asset_extraction: String = sqlx::query_scalar(
+        "SELECT data FROM toonflow.prompts WHERE source_key='scriptAssetExtraction'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect asset extraction prompt");
+    assert!(asset_extraction.contains("newAssets"));
+    assert!(asset_extraction.contains("ageStage"));
+    assert!(!asset_extraction.contains("resultTool"));
+
+    // Derived roles are referenced by their own asset name while the server
+    // decides the panel mode, and the director plan speaks the transition
+    // vocabulary the parser recognises.
+    let storyboard_table = skill_content("production_execution_storyboard_table.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect storyboard table skill");
+    assert!(storyboard_table.contains("**引用资产名称**：[农院便装, 探亲装, 农家小院]"));
+    assert!(storyboard_table.contains("get_flowData({key:\"assets\"})"));
+    let panel = skill_content("production_execution_storyboard_panel.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect storyboard panel skill");
+    assert!(panel.contains("shouldGenerateImage: false"));
+    assert!(!panel.contains("shouldGenerateImage: \"false\""));
+    assert!(panel.contains("由服务端按项目的图像模型确定"));
+    let director_plan = skill_content("production_execution_director_plan.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect director plan skill");
+    for keyword in [
+        "硬切",
+        "叠化",
+        "声音桥",
+        "匹配转场",
+        "动作衔接",
+        "空镜",
+        "连续过渡",
+    ] {
+        assert!(director_plan.contains(keyword), "missing {keyword}");
+    }
+    let table_techniques =
+        skill_content("production_skills/storyboard_table_techniques.md")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect storyboard table techniques");
+    assert!(table_techniques.contains(
+        "`引用资产名称` 写该衍生资产在 `assets` 中 `derive` 条目的名称"
+    ));
+    assert!(!table_techniques.contains("远景→全景→中景"));
+
+    // The script line keeps the source text above template hit metrics and
+    // saves checkpointed episodes without echoing them through the model.
+    for path in [
+        "script_execution_skeleton.md",
+        "script_execution_adaptation.md",
+        "script_agent_supervision.md",
+    ] {
+        let content = skill_content(path)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect {path}: {error}"));
+        assert!(content.contains("原著依据优先于模板指标"), "{path}");
+    }
+    let script_decision = skill_content("script_agent_decision.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect script decision skill");
+    assert!(script_decision.contains("save_scripts`（不传参数）"));
+    assert!(script_decision.contains("get_novel_events({chapterIndexs:[章节号]})"));
+
+    // Video prompts describe the contract Rust appends instead of
+    // contradicting it.
+    for key in [
+        "videoPromptGeneration",
+        "universal_multi_parameter",
+        "universal_first_last_frame",
+        "wan_2_6_single_image_first_frame",
+        "seedance_2_multi_parameter",
+    ] {
+        let data: String =
+            sqlx::query_scalar("SELECT data FROM toonflow.prompts WHERE source_key=$1")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|error| panic!("inspect {key}: {error}"));
+        assert!(!data.contains("[Instruction]"), "{key} still teaches [Instruction]");
+        assert!(!data.contains("全部用英文"), "{key} still requires English");
+        if key != "universal_first_last_frame" && key != "wan_2_6_single_image_first_frame" {
+            assert!(data.contains("<referenceManifest>"), "{key}");
+        }
+    }
+
+    // 0036 moves the rules the runtime used to append into the rows the
+    // "提示词与 Skill" page edits. Each skill carries its rule sections behind
+    // a marker and each auxiliary prompt is a row of its own.
+    for (path, markers) in [
+        (
+            "production_agent_decision.md",
+            &["<!-- toonflow-rules:pipeline -->"][..],
+        ),
+        (
+            "script_agent_decision.md",
+            &["<!-- toonflow-rules:pipeline -->"][..],
+        ),
+        (
+            "production_execution_storyboard_table.md",
+            &[
+                "<!-- toonflow-rules:storyboard-planning -->",
+                "<!-- toonflow-rules:role-binding -->",
+            ][..],
+        ),
+        (
+            "production_execution_director_plan.md",
+            &["<!-- toonflow-rules:director-plan-format -->"][..],
+        ),
+        (
+            "production_execution_storyboard_panel.md",
+            &[
+                "<!-- toonflow-rules:panel-routing -->",
+                "<!-- toonflow-rules:role-binding -->",
+            ][..],
+        ),
+        (
+            "production_execution_storyboard_gen.md",
+            &["<!-- toonflow-rules:storyboard-generation -->"][..],
+        ),
+    ] {
+        let content = skill_content(path)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect {path}: {error}"));
+        for marker in markers {
+            assert_eq!(content.matches(marker).count(), 1, "{path}: {marker}");
+        }
+        // No other skill carries a rule section.
+        assert_eq!(content.matches("<!-- toonflow-rules:").count(), markers.len());
+    }
+    let production_decision = skill_content("production_agent_decision.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect production decision skill");
+    assert!(production_decision.ends_with(
+        "8. 视频生成、配音和成片导出不在 Agent 流程内，引导用户前往视频工作台。"
+    ));
+    assert!(production_decision
+        .contains("`为 targetType=storyboard 的图片编辑节点生成编辑指令`"));
+    let script_decision = skill_content("script_agent_decision.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect script decision skill");
+    assert!(
+        script_decision.ends_with("6. 项目参数未全部确认前，不得调用任何生成或保存工具")
+    );
+    let image_edit = skill_content("production_execution_image_edit.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect image edit skill");
+    assert!(image_edit.contains("从派发指令读取目标类型 `targetType`"));
+    for (path, headings) in [
+        (
+            "production_execution_storyboard_table.md",
+            &["## Toonflow 分镜规划强制执行顺序（不得跳步）", "## 人物资产硬性规则"][..],
+        ),
+        (
+            "production_execution_director_plan.md",
+            &["## 输出格式强制要求"][..],
+        ),
+        (
+            "production_execution_storyboard_panel.md",
+            &["## 写入路由的各模式执行要求", "## 人物资产硬性规则"][..],
+        ),
+        (
+            "production_execution_storyboard_gen.md",
+            &["## 分镜图生成强制流程"][..],
+        ),
+    ] {
+        let content = skill_content(path)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect {path}: {error}"));
+        for heading in headings {
+            assert_eq!(content.matches(heading).count(), 1, "{path}: {heading}");
+        }
+    }
+    let panel = skill_content("production_execution_storyboard_panel.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect storyboard panel skill");
+    for mode in ["纯文本多参模式", "Seedream 模式A", "Nanobanana 模式B"] {
+        assert!(panel.contains(mode), "missing {mode}");
+    }
+    // The stored video prompts state the output language the suffix no longer does.
+    let language = "提示词正文全部使用简体中文，台词保持原文不翻译";
+    for (key, occurrences) in [("seedance_2_multi_parameter", 1), ("videoPromptGeneration", 2)] {
+        let data: String =
+            sqlx::query_scalar("SELECT data FROM toonflow.prompts WHERE source_key=$1")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|error| panic!("inspect {key}: {error}"));
+        assert_eq!(data.matches(language).count(), occurrences, "{key}");
+    }
+    // Every prompt the runtime used to keep in code is one editable row.
+    for (key, phrase) in [
+        ("productionExecutorRules", "## 生产执行约束"),
+        ("productionWorldPriority", "世界观优先级：用户当前明确修改 > 当前剧本"),
+        ("scriptSourcePolicy", "## 原著依据与修订规则（优先于模板的数量和爆款指标）"),
+        ("agentMemoryContext", "历史摘要：\n{summaries}"),
+        ("agentMemorySummary", "将对话压缩为{max}字以内的事实摘要"),
+        ("agentMemoryRetrievalJudge", "只输出相关摘要 ID 的 JSON 数组"),
+        ("assetCharacterIdentityRule", "人物形象默认规则"),
+        ("assetTimeTravelWorldRule", "穿越剧场世界观约束"),
+    ] {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT type,data FROM toonflow.prompts WHERE source_key=$1",
+        )
+        .bind(key)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {key}: {error}"));
+        assert_eq!(rows.len(), 1, "{key}");
+        assert_eq!(rows[0].0, "Agent 规则", "{key}");
+        assert!(rows[0].1.contains(phrase), "{key}");
+    }
+    let editable_before = editable_content_state(&pool).await;
+    sqlx::raw_sql(include_str!(
+        "../../../../sql/postgresql/0036_editable_agent_rules.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("editable agent rules migration is idempotent");
+    assert_eq!(editable_content_state(&pool).await, editable_before);
+
+    // 0037 gives the single-call image prompts rows of their own.
+    for (key, phrase) in [
+        ("imageEditPreservationStoryboard", "保持人物身份、景别、机位、构图和叙事动作"),
+        ("imageEditPreservationRole", "严格保持人物身份、脸部五官、发型、年龄、体型和画风一致"),
+        ("imageEditPreservationCostume", "禁止加入人物或人体模特"),
+        ("imageEditPreservationScene", "保持原镜头构图、透视、空间关系和项目画风"),
+        ("imageEditPreservationTool", "保持道具轮廓、比例和结构"),
+        ("storyboardImageReferenceRule", "人物参考图只用于锁定身份、面容、体型和服装"),
+        ("assetStyleExtraction", "综合分析图片共同画风"),
+    ] {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT type,data FROM toonflow.prompts WHERE source_key=$1",
+        )
+        .bind(key)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {key}: {error}"));
+        assert_eq!(rows.len(), 1, "{key}");
+        assert_eq!(rows[0].0, "Agent 规则", "{key}");
+        assert!(rows[0].1.contains(phrase), "{key}");
+    }
+    let image_rule_rows = editable_content_state(&pool).await;
+    sqlx::raw_sql(include_str!(
+        "../../../../sql/postgresql/0037_editable_image_prompt_rules.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("editable image prompt rules migration is idempotent");
+    assert_eq!(editable_content_state(&pool).await, image_rule_rows);
+
+    // A text customised in the UI no longer carries the baseline content, so
+    // the migration leaves it alone, and its inserts never duplicate rows.
+    sqlx::query(
+        "UPDATE toonflow.skill_list
+         SET content=content||E'\\n\\n<!-- custom -->'
+         WHERE path='production_agent_decision.md'",
+    )
+    .execute(&pool)
+    .await
+    .expect("customise the production decision skill");
+    let custom = skill_content("production_agent_decision.md")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect customised skill");
+    assert!(custom.ends_with("<!-- custom -->"));
+    sqlx::raw_sql(include_str!(
+        "../../../../sql/postgresql/0035_align_agent_prompts.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("agent prompt alignment migration leaves customised text alone");
+    assert_eq!(
+        skill_content("production_agent_decision.md")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect customised skill after rerun"),
+        custom
+    );
+    sqlx::raw_sql(include_str!(
+        "../../../../sql/postgresql/0036_editable_agent_rules.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("editable agent rules migration leaves customised text alone");
+    assert_eq!(
+        skill_content("production_agent_decision.md")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect customised skill after the rules rerun"),
+        custom
+    );
+    let image_edit_rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM toonflow.skill_attributions
+                  WHERE skill_path='production_execution_image_edit.md'),
+               (SELECT count(*) FROM toonflow.agent_deployments
+                  WHERE key='productionAgent:imageEditAgent')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect image edit rows after rerun");
+    assert_eq!(image_edit_rows, (1, 1));
 
     sqlx::query(
         "INSERT INTO toonflow.projects(id,name,create_time,update_time)

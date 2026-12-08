@@ -77,6 +77,9 @@ pub async fn version() -> Json<ApiResponse<&'static str>> {
     Json(ApiResponse::new(env!("CARGO_PKG_VERSION")))
 }
 
+/// Built-in copy of the `assetStyleExtraction` prompt row.
+pub(crate) const STYLE_EXTRACTION: &str = "综合分析图片共同画风，只输出一个括号包裹的中英文画风提示词，格式：(画风：中文描述, idiomatic English style prompt)。无法识别时输出无法描述。";
+
 #[derive(Deserialize)]
 pub struct ExtractStyleRequest {
     images: Vec<String>,
@@ -96,11 +99,13 @@ pub async fn extract_style_prompt(
         .into_iter()
         .map(|image| json!({"type":"image_url","image_url":{"url":image}}))
         .collect::<Vec<_>>();
+    let instruction =
+        crate::toonflow_prompt_store::load(&state.pool, "assetStyleExtraction", STYLE_EXTRACTION).await;
     let raw = crate::ai_client::text_tools(
         &state.pool,
         "universalAi",
         vec![
-            json!({"role":"system","content":"综合分析图片共同画风，只输出一个括号包裹的中英文画风提示词，格式：(画风：中文描述, idiomatic English style prompt)。无法识别时输出无法描述。"}),
+            json!({"role":"system","content":instruction}),
             json!({"role":"user","content":content}),
         ],
         Vec::new(),
@@ -676,14 +681,16 @@ pub async fn save_skill_content(
     {
         return Err(AppError::bad_request("无效的路径"));
     }
-    let result =
-        sqlx::query("UPDATE toonflow.skill_list SET content=$2,update_time=$3 WHERE path=$1")
-            .bind(request.path)
-            .bind(request.content)
-            .bind(chrono::Utc::now().timestamp_millis())
-            .execute(&state.pool)
-            .await
-            .map_err(|_| AppError::internal("failed to save skill content"))?;
+    // md5 mirrors the content, the way the sync script and migrations keep it.
+    let result = sqlx::query(
+        "UPDATE toonflow.skill_list SET content=$2,md5=md5($2),update_time=$3 WHERE path=$1",
+    )
+    .bind(request.path)
+    .bind(request.content)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&state.pool)
+    .await
+    .map_err(|_| AppError::internal("failed to save skill content"))?;
     affected(result.rows_affected(), "skill")?;
     Ok(Json(ApiResponse::new(())))
 }

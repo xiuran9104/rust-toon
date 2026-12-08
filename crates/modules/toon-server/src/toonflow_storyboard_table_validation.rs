@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const FORBIDDEN_VISUAL_TERMS: &[&str] = &[
     "光线", "打光", "逆光", "侧光", "顶光", "暖光", "冷光", "阳光", "日光", "灯光", "阴影", "色温",
@@ -11,23 +11,50 @@ const APPEARANCE_TERMS: &[&str] = &[
 ];
 const MULTI_SHOT_TERMS: &[&str] = &["蒙太奇", "快切", "定格画面", "多景别", "→"];
 
-pub fn asset_names(assets: &Value) -> Vec<String> {
+/// Asset names a storyboard row may mention, plus the derived assets of each
+/// base asset. A derived role is named after its appearance (`病号服造型`)
+/// while the storyboard names the character by its base name (`王闲`), so a
+/// base name counts as referenced when one of its derived assets is.
+#[derive(Default)]
+pub struct KnownAssets {
+    pub names: Vec<String>,
+    pub derived_by_base: BTreeMap<String, Vec<String>>,
+}
+
+pub fn known_assets(assets: &Value) -> KnownAssets {
     let mut names = BTreeSet::new();
+    let mut derived_by_base: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for asset in assets.as_array().into_iter().flatten() {
-        collect_name(asset, &mut names);
+        let mut base = BTreeSet::new();
+        collect_name(asset, &mut base);
         for derived in asset
             .get("derive")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            collect_name(derived, &mut names);
+            let mut derived_names = BTreeSet::new();
+            collect_name(derived, &mut derived_names);
+            names.extend(derived_names.iter().cloned());
+            for base_name in &base {
+                derived_by_base
+                    .entry(base_name.clone())
+                    .or_default()
+                    .extend(derived_names.iter().cloned());
+            }
         }
+        names.extend(base);
     }
-    names
-        .into_iter()
-        .filter(|name| name.chars().count() >= 2)
-        .collect()
+    KnownAssets {
+        names: names
+            .into_iter()
+            .filter(|name| name.chars().count() >= 2)
+            .collect(),
+        derived_by_base: derived_by_base
+            .into_iter()
+            .map(|(base, derived)| (base, derived.into_iter().collect()))
+            .collect(),
+    }
 }
 
 fn collect_name(value: &Value, names: &mut BTreeSet<String>) {
@@ -41,7 +68,17 @@ fn collect_name(value: &Value, names: &mut BTreeSet<String>) {
     }
 }
 
+/// Validation without any derived assets, for callers that only know names.
+#[cfg(test)]
 pub fn validate(table: &str, known_asset_names: &[String]) -> Vec<String> {
+    validate_with_derived(table, known_asset_names, &BTreeMap::new())
+}
+
+pub fn validate_with_derived(
+    table: &str,
+    known_asset_names: &[String],
+    derived_by_base: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut issues = Vec::new();
     let mut referenced_names = BTreeSet::new();
     let mut location = "分镜表".to_string();
@@ -187,7 +224,17 @@ pub fn validate(table: &str, known_asset_names: &[String]) -> Vec<String> {
             ));
         }
         for name in known_asset_names {
-            if visual.contains(name) && !referenced_names.contains(name) {
+            if !visual.contains(name.as_str()) || referenced_names.contains(name) {
+                continue;
+            }
+            let derived_referenced = derived_by_base
+                .get(name)
+                .is_some_and(|derived| {
+                    derived
+                        .iter()
+                        .any(|derived| referenced_names.contains(derived))
+                });
+            if !derived_referenced {
                 issues.push(format!(
                     "{shot} 出现资产角色/物件「{name}」，但当前片段引用资产名称未包含它"
                 ));
@@ -370,5 +417,48 @@ mod tests {
         assert!(issues.iter().any(|issue| issue.contains("缺少景别")));
         assert!(issues.iter().any(|issue| issue.contains("缺少运镜")));
         assert!(issues.iter().any(|issue| issue.contains("不一致")));
+    }
+
+    #[test]
+    fn a_base_name_is_referenced_through_a_derived_asset() {
+        let assets = serde_json::json!([
+            {"name": "王闲", "id": 1, "derive": [{"name": "病号服造型", "id": 19}, {"name": "武神装", "id": 20}]},
+            {"name": "叶弥月", "id": 2, "derive": [{"name": "按摩师伪装", "id": 21}]},
+            {"name": "重症监护室", "id": 30}
+        ]);
+        let known = super::known_assets(&assets);
+        assert_eq!(known.names.len(), 6);
+        assert_eq!(
+            known.derived_by_base.get("王闲").map(Vec::as_slice),
+            Some(&["武神装".to_string(), "病号服造型".to_string()][..])
+        );
+        assert!(!known.derived_by_base.contains_key("重症监护室"));
+
+        let table = |names: &str| {
+            format!(
+                "## 场1：病房 ｜ 参演角色：王闲\n### 片段一（约4s）\n**引用资产名称**：[{names}]\n**引用资产ID**：[19]\n| 序号 | 画面描述 | 时长 | 景别 | 运镜 | 台词 | 音效 |\n|---|---|---|---|---|---|---|\n| 1 | 王闲躺在病床上。 | 4 | 中景 | 固定 |  |  |\n"
+            )
+        };
+        let unreferenced = |issues: &[String]| {
+            issues
+                .iter()
+                .any(|issue| issue.contains("出现资产角色/物件"))
+        };
+
+        // The storyboard names the character by its base name and references
+        // one of its derived appearances.
+        assert!(!unreferenced(&super::validate_with_derived(
+            &table("病号服造型"),
+            &known.names,
+            &known.derived_by_base
+        )));
+        // A base name is still required in the reference list without a
+        // derived asset, or when only another character's asset is listed.
+        assert!(unreferenced(&validate(&table("病号服造型"), &known.names)));
+        assert!(unreferenced(&super::validate_with_derived(
+            &table("按摩师伪装"),
+            &known.names,
+            &known.derived_by_base
+        )));
     }
 }
